@@ -401,6 +401,69 @@ fn automatic_export_verification_reports_corrupt_output_without_changing_sources
 }
 
 #[test]
+fn preview_errors_for_a_damaged_export_explain_how_to_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = common::base_game(temp.path());
+    let folder = temp.path().join("export");
+    install::export_merged(&base, &folder, SilentProgress).unwrap();
+    let manifest = folder.join(".orbis-export.json");
+    let original = fs::read(&manifest).unwrap();
+    let pkg = package(temp.path());
+    let previews = || {
+        [
+            Operation::PreviewUpdate {
+                package: readable_update(&pkg),
+                base: install::GameTarget::open(folder.clone()),
+                mode: install::InstallMode::Separate,
+            },
+            Operation::PreviewExport {
+                base: install::GameTarget::open(folder.clone()),
+                output: temp.path().join("copy"),
+                resume: true,
+            },
+        ]
+    };
+    fs::write(&manifest, b"{").unwrap();
+    for preview in previews() {
+        let error = run(preview, &SilentProgress).unwrap_err();
+        for detail in [".orbis-export.json", "check again", "EOF"] {
+            assert!(error.details.contains(detail), "{}", error.details);
+        }
+    }
+    fs::write(manifest, original).unwrap();
+    for preview in previews() {
+        run(preview, &SilentProgress).unwrap();
+    }
+}
+
+#[test]
+fn cancelling_while_reading_an_export_manifest_stops_folder_discovery() {
+    use std::sync::atomic::AtomicU64;
+    #[derive(Default)]
+    struct CancelAfterRead(AtomicU64);
+    impl ExtractProgress for CancelAfterRead {
+        fn bytes_processed(&self, bytes: u64) {
+            self.0.fetch_add(bytes, Ordering::Relaxed);
+        }
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed) > 0
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = common::base_game(temp.path());
+    let folder = temp.path().join("export");
+    install::export_merged(&base, &folder, SilentProgress).unwrap();
+    let manifest = folder.join(".orbis-export.json");
+    let mut data = fs::read(&manifest).unwrap();
+    data.resize(1024 * 1024, b' ');
+    fs::write(manifest, &data).unwrap();
+    let progress = CancelAfterRead::default();
+    let error = run(Operation::OpenFolder(folder), &progress).unwrap_err();
+    assert!(error.cancelled, "{error:?}");
+    assert!(progress.0.load(Ordering::Relaxed) < data.len() as u64);
+}
+
+#[test]
 fn opening_an_export_reads_only_the_manifest_and_verification_detects_its_replacement() {
     struct ChangeManifest(PathBuf);
     impl ExtractProgress for ChangeManifest {

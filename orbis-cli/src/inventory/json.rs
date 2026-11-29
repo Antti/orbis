@@ -1,5 +1,6 @@
 //! Bounded manifest reads and durable replacement through a temporary file.
-use super::{InventoryError, Result, invalid};
+use super::{InventoryError, Result, check_cancelled, invalid};
+use crate::{ExtractProgress, SilentProgress};
 use cap_std::fs::{Dir, OpenOptions};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{Read, Write};
@@ -7,14 +8,37 @@ use std::io::{Read, Write};
 pub(crate) const MAX_JSON: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn read_json<T: DeserializeOwned>(dir: &Dir, name: &str) -> Result<T> {
-    if !dir.symlink_metadata(name)?.is_file() {
+    read_json_with_progress(dir, name, &SilentProgress)
+}
+
+pub(crate) fn read_json_with_progress<T: DeserializeOwned>(
+    dir: &Dir,
+    name: &str,
+    progress: &impl ExtractProgress,
+) -> Result<T> {
+    let metadata = dir.symlink_metadata(name)?;
+    if !metadata.is_file() {
         return Err(invalid("expected a regular file, not a symlink"));
     }
-    let mut data = Vec::new();
-    dir.open(name)?.take(MAX_JSON + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_JSON {
+    if metadata.len() > MAX_JSON {
         return Err(InventoryError::ManifestTooLarge);
     }
+    progress.bytes_total(metadata.len());
+    let mut file = dir.open(name)?.take(MAX_JSON + 1);
+    let mut data = Vec::new();
+    const CHUNK: u64 = 64 * 1024;
+    loop {
+        check_cancelled(progress)?;
+        let read = file.by_ref().take(CHUNK).read_to_end(&mut data)? as u64;
+        if data.len() as u64 > MAX_JSON {
+            return Err(InventoryError::ManifestTooLarge);
+        }
+        progress.bytes_processed(read);
+        if read < CHUNK {
+            break;
+        }
+    }
+    check_cancelled(progress)?;
     Ok(serde_json::from_slice(&data)?)
 }
 pub(crate) fn write_json(dir: &Dir, name: &str, value: &impl Serialize) -> Result<()> {

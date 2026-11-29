@@ -16,7 +16,7 @@ pub use directory::{DirectoryIssue, DirectoryIssueKind};
 pub(crate) use directory::{apple_double, verify_tree};
 #[cfg(test)]
 pub(crate) use json::MAX_JSON;
-pub(crate) use json::{read_json, sync_dir, write_json};
+pub(crate) use json::{read_json, read_json_with_progress, sync_dir, write_json};
 
 type Result<T> = std::result::Result<T, InventoryError>;
 
@@ -38,6 +38,13 @@ fn invalid(message: impl Into<String>) -> InventoryError {
     InventoryError::Invalid {
         message: message.into(),
     }
+}
+
+pub(crate) fn check_cancelled(progress: &impl ExtractProgress) -> Result<()> {
+    if progress.is_cancelled() {
+        return Err(InventoryError::Cancelled);
+    }
+    Ok(())
 }
 
 /// A stable digest of the serialized records without allocating another copy.

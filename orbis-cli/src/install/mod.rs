@@ -14,7 +14,7 @@ mod export;
 mod merge;
 pub use directory::{
     DirectoryIssue, DirectoryIssueKind, DirectoryReport, ExportSummary, OpenedExport,
-    inspect_export, verify_directory,
+    inspect_export, inspect_export_with_progress, verify_directory,
 };
 pub use merge::{MergeStatus, merge_status};
 mod preflight;
@@ -78,6 +78,12 @@ pub enum InstallError {
     Extract { source: ExtractError },
     #[snafu(display("invalid installation state"))]
     State { source: serde_json::Error },
+    #[snafu(display(
+        "Cannot read .orbis-export.json. Repair the manifest and run the check again."
+    ))]
+    UnreadableExportManifest {
+        source: std::sync::Arc<InstallError>,
+    },
 }
 impl InstallError {
     fn missing_update_key(slot: usize) -> Self {

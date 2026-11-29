@@ -1,11 +1,12 @@
 //! Portable export inventories. These hashes detect changes, not authenticity.
 use super::{InstallError, Result, invalid, storage};
-use crate::ExtractProgress;
 use crate::fs_output::directory_identity;
-use crate::inventory::FileRecord;
 pub use crate::inventory::{DirectoryIssue, DirectoryIssueKind};
+use crate::inventory::{FileRecord, check_cancelled};
+use crate::{ExtractError, ExtractProgress, SilentProgress};
 use cap_std::{ambient_authority, fs::Dir};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -56,18 +57,30 @@ pub struct ExportSummary {
 }
 
 impl ExportManifest {
-    fn inventory_fingerprint(&self) -> Result<[u8; 32]> {
+    fn inventory_fingerprint(&self, progress: &impl ExtractProgress) -> Result<[u8; 32]> {
         // Resume rewrites only the completion flag. All inventory fields stay bound.
-        crate::inventory::fingerprint(&(
-            self.schema_version,
-            &self.title_id,
-            &self.content_id,
-            &self.base_version,
-            &self.update_version,
-            &self.directories,
-            &self.files,
-        ))
-        .map_err(Into::into)
+        let mut hash = Sha256::new();
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                self.schema_version,
+                &self.title_id,
+                &self.content_id,
+                &self.base_version,
+                &self.update_version,
+                self.directories.len(),
+                self.files.len(),
+            ),
+        )?;
+        for directory in &self.directories {
+            check_cancelled(progress)?;
+            serde_json::to_writer(&mut hash, directory)?;
+        }
+        for file in &self.files {
+            check_cancelled(progress)?;
+            serde_json::to_writer(&mut hash, file)?;
+        }
+        Ok(hash.finalize().into())
     }
 }
 
@@ -81,7 +94,7 @@ impl ExportSummary {
     }
 
     fn check(&self, manifest: &ExportManifest) -> Result<()> {
-        if manifest.inventory_fingerprint()? != self.fingerprint {
+        if manifest.inventory_fingerprint(&SilentProgress)? != self.fingerprint {
             return Err(invalid(
                 "The export inventory changed. Use Refresh on the Exported game screen to select the current copy.",
             ));
@@ -110,10 +123,16 @@ impl OpenedExport {
 
     fn selected_manifest(&self, dir: &Dir) -> Result<ExportManifest> {
         self.check_identity(dir)?;
-        let summary = self
-            .summary()
-            .map_err(|_| invalid("Use Refresh to reopen the repaired export manifest."))?;
-        let manifest = read_manifest(dir)?;
+        let summary =
+            self.summary
+                .as_ref()
+                .map_err(|source| InstallError::UnreadableExportManifest {
+                    source: Arc::clone(source),
+                })?;
+        let manifest =
+            read_manifest(dir).map_err(|source| InstallError::UnreadableExportManifest {
+                source: Arc::new(source),
+            })?;
         summary.check(&manifest)?;
         Ok(manifest)
     }
@@ -122,7 +141,15 @@ impl OpenedExport {
     pub(super) fn installation_completion(&self, dir: &Dir) -> Result<Option<bool>> {
         if self.summary.is_err() {
             self.check_identity(dir)?;
-            return Ok(None);
+            match read_manifest(dir) {
+                Ok(_) => {}
+                Err(InstallError::Io { source })
+                    if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Ok(None),
+            }
+            return Err(invalid(
+                "The export manifest changed. Use Refresh on the Exported game screen before checking installation status again.",
+            ));
         }
         Ok(Some(self.selected_manifest(dir)?.complete))
     }
@@ -161,28 +188,57 @@ impl OpenedExport {
 
 /// A present manifest identifies an export even if its inventory cannot be read.
 pub fn inspect_export(path: &Path) -> Result<Option<OpenedExport>> {
+    inspect_export_with_progress(path, &SilentProgress)
+}
+
+/// Discover a selected folder's export inventory with cooperative cancellation.
+pub fn inspect_export_with_progress(
+    path: &Path,
+    progress: &impl ExtractProgress,
+) -> Result<Option<OpenedExport>> {
+    check_cancelled(progress)?;
     let dir = Dir::open_ambient_dir(path, ambient_authority())?;
     if !storage::exists(&dir, MANIFEST)? {
+        check_cancelled(progress)?;
         return Ok(None);
     }
-    let summary = read_manifest(&dir).and_then(|manifest| {
+    let identity = directory_identity(&dir)?;
+    progress.phase("Reading export manifest");
+    let summary = read_manifest_with_progress(&dir, progress).and_then(|manifest| {
         Ok(ExportSummary {
-            fingerprint: manifest.inventory_fingerprint()?,
+            fingerprint: manifest.inventory_fingerprint(progress)?,
             title_id: manifest.title_id,
             base_version: manifest.base_version,
             update_version: manifest.update_version,
             complete: manifest.complete,
         })
     });
+    if let Err(
+        error @ InstallError::Extract {
+            source: ExtractError::Cancelled,
+        },
+    ) = summary
+    {
+        return Err(error);
+    }
+    check_cancelled(progress)?;
     Ok(Some(OpenedExport {
         path: path.to_path_buf(),
-        identity: directory_identity(&dir)?,
+        identity,
         summary: summary.map_err(Arc::new),
     }))
 }
 
 pub(super) fn read_manifest(dir: &Dir) -> Result<ExportManifest> {
-    let manifest: ExportManifest = storage::read_json(dir, MANIFEST)?;
+    read_manifest_with_progress(dir, &SilentProgress)
+}
+
+fn read_manifest_with_progress(
+    dir: &Dir,
+    progress: &impl ExtractProgress,
+) -> Result<ExportManifest> {
+    let manifest: ExportManifest =
+        crate::inventory::read_json_with_progress(dir, MANIFEST, progress)?;
     if manifest.schema_version != 1 {
         return Err(invalid("unsupported export manifest version"));
     }
@@ -193,6 +249,7 @@ pub(super) fn read_manifest(dir: &Dir) -> Result<ExportManifest> {
         .map(|p| (p, true))
         .chain(manifest.files.iter().map(|f| (&f.path, false)))
     {
+        check_cancelled(progress)?;
         storage::validate_path(path)?;
         if paths
             .insert(path.to_ascii_lowercase(), (path, directory))
@@ -202,6 +259,7 @@ pub(super) fn read_manifest(dir: &Dir) -> Result<ExportManifest> {
         }
     }
     for (path, _) in paths.values() {
+        check_cancelled(progress)?;
         let mut ancestor = Path::new(path).parent();
         while let Some(parent) = ancestor.filter(|p| !p.as_os_str().is_empty()) {
             let name = parent
@@ -217,6 +275,7 @@ pub(super) fn read_manifest(dir: &Dir) -> Result<ExportManifest> {
         }
     }
     for file in &manifest.files {
+        check_cancelled(progress)?;
         if file.sha256.len() != 64
             || !file
                 .sha256

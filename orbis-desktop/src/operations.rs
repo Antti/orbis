@@ -345,10 +345,12 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             report: opened.verify(progress)?,
             export: CheckedExport::Opened(opened),
         }),
-        Operation::OpenFolder(path) => match install::inspect_export(&path)? {
-            Some(export) => Ok(Outcome::ExportOpened(export)),
-            None => check_game(install::GameTarget::open(path), progress),
-        },
+        Operation::OpenFolder(path) => {
+            match install::inspect_export_with_progress(&path, progress)? {
+                Some(export) => Ok(Outcome::ExportOpened(export)),
+                None => check_game(install::GameTarget::open(path), progress),
+            }
+        }
         Operation::PreviewUpdate {
             package,
             base,

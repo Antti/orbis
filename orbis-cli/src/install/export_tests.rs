@@ -204,23 +204,34 @@ fn rollback_rechecks_the_selected_inventory_after_hashing_the_update() {
     fs::write(base.join("extra"), b"NEW").unwrap();
     export_merged(&base, &replacement, SilentProgress).unwrap();
     install_update(&selected, "base.txt", b"PATCH");
-    let target = GameTarget::from_export(install::inspect_export(&selected).unwrap().unwrap());
-    let (_, plan) = target.status_with_rollback(&SilentProgress).unwrap();
-    let progress = SyncInventory {
-        original: selected.join(super::super::directory::MANIFEST),
-        replacement: replacement.join(super::super::directory::MANIFEST),
-        synced: AtomicBool::new(false),
-    };
-    let error = plan.unwrap().apply(&selected, &progress).unwrap_err();
-    assert!(progress.synced.load(Ordering::Relaxed));
-    assert!(error.to_string().contains("inventory changed"), "{error}");
-    let status = install::status(&selected, SilentProgress).unwrap();
-    assert_eq!(status.active_version.as_deref(), Some("01.09"));
-    assert_eq!(status.rollback, "base");
-    assert_eq!(
-        fs::read(temp.path().join("export-UPDATE/base.txt")).unwrap(),
-        b"PATCH"
-    );
+    let manifest = selected.join(super::super::directory::MANIFEST);
+    let open = || GameTarget::from_export(install::inspect_export(&selected).unwrap().unwrap());
+    for damaged in [false, true] {
+        if damaged {
+            fs::write(&manifest, b"{").unwrap();
+        }
+        let (_, plan) = open().status_with_rollback(&SilentProgress).unwrap();
+        let progress = SyncInventory {
+            original: manifest.clone(),
+            replacement: replacement.join(super::super::directory::MANIFEST),
+            synced: AtomicBool::new(false),
+        };
+        let error = plan.unwrap().apply(&selected, &progress).unwrap_err();
+        assert!(progress.synced.load(Ordering::Relaxed));
+        assert!(error.to_string().contains("Refresh"), "{error}");
+        let status = install::status(&selected, SilentProgress).unwrap();
+        assert_eq!(status.active_version.as_deref(), Some("01.09"));
+        assert_eq!(status.rollback, "base");
+        assert_eq!(
+            fs::read(temp.path().join("export-UPDATE/base.txt")).unwrap(),
+            b"PATCH"
+        );
+    }
+    let (_, fresh_plan) = open().status_with_rollback(&SilentProgress).unwrap();
+    fresh_plan
+        .unwrap()
+        .apply(&selected, SilentProgress)
+        .unwrap();
 }
 
 #[test]
