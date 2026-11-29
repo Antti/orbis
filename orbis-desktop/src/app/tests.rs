@@ -554,10 +554,11 @@ fn picked_export_is_checked_from_update_preview_through_confirmation() {
     let pkg = temp.path().join("update.pkg");
     fs::write(&pkg, crate::common::update("01.12", "base.txt", b"PATCH")).unwrap();
     let manifest = selected.join(".orbis-export.json");
-    let original = fs::read(&manifest).unwrap();
-    let mut partial: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let mut partial: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     partial["complete"] = false.into();
     fs::write(&manifest, serde_json::to_vec(&partial).unwrap()).unwrap();
+    fs::remove_file(selected.join("sce_sys/param.sfo")).unwrap();
 
     let mut app = OrbisApp::default();
     app.open(pkg);
@@ -566,10 +567,11 @@ fn picked_export_is_checked_from_update_preview_through_confirmation() {
     click(&mut app, "Check update");
     finish(&mut app);
     assert!(app.update_target.preview().is_none());
-    assert!(app.notice.as_ref().unwrap().details.contains("incomplete"));
+    let details = &app.notice.as_ref().unwrap().details;
+    assert!(details.contains("Resume the export"), "{details}");
     click(&mut app, "Done");
 
-    fs::write(&manifest, original).unwrap();
+    install::resume_export(&base, &selected, SilentProgress).unwrap();
     click(&mut app, "Check update");
     finish(&mut app);
     assert!(app.update_target.preview().is_some());

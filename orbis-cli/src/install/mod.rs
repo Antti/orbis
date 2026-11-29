@@ -309,7 +309,7 @@ fn run_install<R: AsRef<[u8]> + Sync>(
     target.check_complete_export(&layout)?;
     match mode {
         InstallMode::Separate => install_separate(pkg, layout, plan, target, progress),
-        InstallMode::Merge => merge::install_planned(pkg, layout, plan, progress),
+        InstallMode::Merge => merge::install_planned(pkg, layout, plan, target, progress),
     }
 }
 

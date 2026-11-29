@@ -425,6 +425,8 @@ fn preview_update(
         Ok(None) => {}
     }
 
+    // An interrupted export may lack PARAM.SFO. Recheck after planning in case the folder changes.
+    target.validate_complete_export()?;
     let outcome = match package {
         UpdatePackage::Locked(update) => {
             Outcome::UpdateTarget(update.check_target(&target.path, mode))

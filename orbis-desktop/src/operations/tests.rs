@@ -714,6 +714,61 @@ fn reexport_after_update_uses_the_installed_game_when_its_symlink_moves() {
 }
 
 #[test]
+fn merge_rechecks_the_game_when_a_manifest_appears_while_hashing_originals() {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    struct SyncManifest {
+        saved: PathBuf,
+        destination: PathBuf,
+        staged_bytes: u64,
+        checking: AtomicBool,
+        hashed: AtomicU64,
+    }
+    impl ExtractProgress for SyncManifest {
+        fn phase(&self, name: &str) {
+            self.checking.store(
+                name == "Checking update and original files",
+                Ordering::Relaxed,
+            );
+        }
+        fn bytes_processed(&self, bytes: u64) {
+            // The merge hashes the staged update, scans the base's names, then hashes originals.
+            if self.checking.load(Ordering::Relaxed)
+                && self.hashed.fetch_add(bytes, Ordering::Relaxed) == self.staged_bytes
+            {
+                fs::copy(&self.saved, &self.destination).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = common::base_game(dir.path());
+    let copy = dir.path().join("copy");
+    install::export_merged(&base, &copy, SilentProgress).unwrap();
+    let sfo = base.join("sce_sys/param.sfo");
+    let original = fs::read(&sfo).unwrap();
+    let preview = update_preview(&package(dir.path()), &base, install::InstallMode::Merge);
+    let sync = SyncManifest {
+        saved: copy.join(".orbis-export.json"),
+        destination: base.join(".orbis-export.json"),
+        staged_bytes: preview.plan.extracted_bytes,
+        checking: AtomicBool::new(false),
+        hashed: AtomicU64::new(0),
+    };
+    let error = run(Operation::InstallUpdate(preview), &sync).unwrap_err();
+    assert!(error.details.contains("export manifest"), "{error:?}");
+    assert!(sync.destination.is_file());
+    assert_eq!(fs::read(sfo).unwrap(), original);
+    assert!(!base.join("new.txt").exists());
+    assert!(install::merge_status(&base).unwrap().is_none());
+    assert!(
+        !dir.path()
+            .join(".CUSA00000.orbis-install/merge-preparing")
+            .exists()
+    );
+}
+
+#[test]
 fn refuses_a_changed_update_after_preview() {
     for mode in [install::InstallMode::Separate, install::InstallMode::Merge] {
         let dir = tempfile::tempdir().unwrap();

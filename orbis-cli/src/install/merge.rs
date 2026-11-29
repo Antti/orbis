@@ -226,6 +226,7 @@ pub(super) fn install_planned<R: AsRef<[u8]> + Sync>(
     pkg: &Pkg<R>,
     layout: Layout,
     plan: InstallPlan,
+    target: &GameTarget,
     progress: impl ExtractProgress,
 ) -> Result<InstallPlan> {
     cleanup(&layout)?;
@@ -317,6 +318,7 @@ pub(super) fn install_planned<R: AsRef<[u8]> + Sync>(
         drop(incoming);
         drop(originals);
         drop(stage);
+        target.check_complete_export(&layout)?;
         exclusive_move(root, PREPARING.as_ref(), root, ACTIVE.as_ref())?;
         sync_dir(root)?;
         checkpoint("journal");
