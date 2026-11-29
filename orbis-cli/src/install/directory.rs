@@ -127,6 +127,13 @@ impl OpenedExport {
         Ok(Some(self.selected_manifest(dir)?.complete))
     }
 
+    pub(super) fn bind_install_path(&mut self, resolved: &Path) -> Result<()> {
+        let dir = Dir::open_ambient_dir(resolved, ambient_authority())?;
+        self.installation_completion(&dir)?;
+        resolved.clone_into(&mut self.path);
+        Ok(())
+    }
+
     pub(super) fn require_complete(&self, dir: &Dir) -> Result<ExportManifest> {
         let manifest = self.selected_manifest(dir)?;
         if !manifest.complete {

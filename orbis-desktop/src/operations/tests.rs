@@ -621,6 +621,99 @@ fn previews_and_installs_updates_without_changing_the_base() {
 }
 
 #[test]
+fn an_export_manifest_appearing_after_update_preview_blocks_activation() {
+    struct AddManifest {
+        saved: PathBuf,
+        destination: PathBuf,
+    }
+    impl ExtractProgress for AddManifest {
+        fn phase(&self, name: &str) {
+            if name == "Activating update" {
+                fs::copy(&self.saved, &self.destination).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = common::base_game(&dir.path().join("source"));
+    let base = dir.path().join("game");
+    install::export_merged(&source, &base, SilentProgress).unwrap();
+    let manifest = base.join(".orbis-export.json");
+    let mut inventory: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    inventory["complete"] = false.into();
+    let saved = dir.path().join("incomplete.json");
+    fs::write(&saved, serde_json::to_vec(&inventory).unwrap()).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    let path = package(dir.path());
+
+    let preview = update_preview(&path, &base, install::InstallMode::Separate);
+    fs::copy(&saved, &manifest).unwrap();
+    let error = run(Operation::InstallUpdate(preview), &SilentProgress).unwrap_err();
+    assert!(
+        error.details.contains("export manifest"),
+        "{}",
+        error.details
+    );
+    assert!(!dir.path().join(".game.orbis-install").exists());
+
+    fs::remove_file(&manifest).unwrap();
+    let preview = update_preview(&path, &base, install::InstallMode::Separate);
+    let error = run(
+        Operation::InstallUpdate(preview),
+        &AddManifest {
+            saved,
+            destination: manifest,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.details.contains("export manifest"),
+        "{}",
+        error.details
+    );
+    assert!(!dir.path().join("game-UPDATE").exists());
+    assert!(!dir.path().join(".game.orbis-install/staging").exists());
+    assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"BASE");
+}
+
+#[cfg(unix)]
+#[test]
+fn reexport_after_update_uses_the_installed_game_when_its_symlink_moves() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = common::base_game(dir.path());
+    let selected = dir.path().join("selected");
+    let other = dir.path().join("other");
+    install::export_merged(&source, &selected, SilentProgress).unwrap();
+    fs::write(source.join("base.txt"), b"OTHER").unwrap();
+    install::export_merged(&source, &other, SilentProgress).unwrap();
+    let link = dir.path().join("current-game");
+    symlink(&selected, &link).unwrap();
+    let preview = update_preview(&package(dir.path()), &link, install::InstallMode::Separate);
+    let Outcome::UpdateInstalled { target, .. } =
+        run(Operation::InstallUpdate(preview), &SilentProgress).unwrap()
+    else {
+        panic!("expected an installed update");
+    };
+    fs::remove_file(&link).unwrap();
+    symlink(&other, &link).unwrap();
+
+    let copy = dir.path().join("copy");
+    let preview =
+        install::ExportPreview::from_target(target, &copy, false, SilentProgress).unwrap();
+    let report = preview
+        .export(SilentProgress)
+        .unwrap()
+        .verify(SilentProgress)
+        .unwrap();
+    assert!(report.complete && report.issues.is_empty());
+    assert_eq!(fs::read(copy.join("base.txt")).unwrap(), b"BASE");
+    assert_eq!(fs::read(copy.join("new.txt")).unwrap(), b"NEW DATA");
+}
+
+#[test]
 fn refuses_a_changed_update_after_preview() {
     for mode in [install::InstallMode::Separate, install::InstallMode::Merge] {
         let dir = tempfile::tempdir().unwrap();

@@ -5,6 +5,7 @@ use super::{
     storage::{self, Layout, Manifest, RollbackTarget},
 };
 use crate::ExtractProgress;
+use cap_std::{ambient_authority, fs::Dir};
 use fs2::FileExt;
 use orbis_pkg::header::ContentId;
 use serde::Serialize;
@@ -41,7 +42,41 @@ impl Drop for ReadLock {
 pub struct GameTarget {
     pub path: PathBuf,
     update: Option<ContentId>,
-    export: Option<Arc<OpenedExport>>,
+    export: ExportSelection,
+}
+
+/// A preview records whether the game had a manifest. One-shot operations can use an uninspected path.
+#[derive(Clone, Debug)]
+enum ExportSelection {
+    Uninspected,
+    NoManifest,
+    Opened(Arc<OpenedExport>),
+}
+
+impl ExportSelection {
+    fn opened(&self) -> Option<&Arc<OpenedExport>> {
+        match self {
+            Self::Opened(export) => Some(export),
+            _ => None,
+        }
+    }
+
+    fn require_complete(&self, open_dir: impl FnOnce() -> Result<Dir>) -> Result<()> {
+        match self {
+            Self::Uninspected => {}
+            Self::NoManifest => {
+                if storage::exists(&open_dir()?, super::directory::MANIFEST)? {
+                    return Err(super::invalid(
+                        "An export manifest appeared in the selected game folder. Check the preview again.",
+                    ));
+                }
+            }
+            Self::Opened(export) => {
+                export.require_complete(&open_dir()?)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl GameTarget {
@@ -49,7 +84,7 @@ impl GameTarget {
         Self {
             path,
             update: None,
-            export: None,
+            export: ExportSelection::Uninspected,
         }
     }
 
@@ -57,18 +92,21 @@ impl GameTarget {
         Self {
             path: export.path().to_owned(),
             update: None,
-            export: Some(Arc::new(export)),
+            export: ExportSelection::Opened(Arc::new(export)),
         }
     }
 
     pub fn opened_export(&self) -> Option<&OpenedExport> {
-        self.export.as_deref()
+        self.export.opened().map(Arc::as_ref)
     }
 
     /// Inspect a newly picked folder while preserving any earlier export selection.
     pub fn bind_export(mut self) -> Result<Self> {
-        if self.export.is_none() {
-            self.export = super::inspect_export(&self.path)?.map(Arc::new);
+        if self.opened_export().is_none() {
+            self.export = match super::inspect_export(&self.path)? {
+                Some(export) => ExportSelection::Opened(Arc::new(export)),
+                None => ExportSelection::NoManifest,
+            };
         }
         Ok(self)
     }
@@ -81,7 +119,9 @@ impl GameTarget {
     pub fn with_update(mut self, id: ContentId) -> Result<Self> {
         self.path = self.path.canonicalize()?;
         self.update = Some(id);
-        self.validate_selection()?;
+        if let ExportSelection::Opened(export) = &mut self.export {
+            Arc::make_mut(export).bind_install_path(&self.path)?;
+        }
         Ok(self)
     }
 
@@ -92,7 +132,7 @@ impl GameTarget {
 
     fn selection_completion(&self) -> Result<Option<bool>> {
         if let Some(export) = self.opened_export() {
-            let dir = cap_std::fs::Dir::open_ambient_dir(&self.path, cap_std::ambient_authority())?;
+            let dir = Dir::open_ambient_dir(&self.path, ambient_authority())?;
             return export.installation_completion(&dir);
         }
         Ok(None)
@@ -100,18 +140,12 @@ impl GameTarget {
 
     /// Installing or re-exporting needs a complete copy. Recovery can use an incomplete one.
     pub fn validate_complete_export(&self) -> Result<()> {
-        if let Some(export) = self.opened_export() {
-            let dir = cap_std::fs::Dir::open_ambient_dir(&self.path, cap_std::ambient_authority())?;
-            export.require_complete(&dir)?;
-        }
-        Ok(())
+        self.export
+            .require_complete(|| Ok(Dir::open_ambient_dir(&self.path, ambient_authority())?))
     }
 
     pub(super) fn check_complete_export(&self, layout: &Layout) -> Result<()> {
-        if let Some(export) = self.opened_export() {
-            export.require_complete(&layout.base_dir()?)?;
-        }
-        Ok(())
+        self.export.require_complete(|| layout.base_dir())
     }
 
     /// Apply the confirmed plan to this target, with the selected export checked under the lock.
@@ -156,7 +190,7 @@ impl GameTarget {
         self.validate_selection()?;
         let result = scan(self, progress, true)?;
         if let Some(complete) = self.selection_completion()?
-            && let Some(export) = &mut self.export
+            && let ExportSelection::Opened(export) = &mut self.export
         {
             Arc::make_mut(export).set_completion(complete);
         }
@@ -372,7 +406,7 @@ fn scan(
         report.base_version.clone(),
         active,
         previous,
-        target.export.clone(),
+        target.export.opened().cloned(),
     ) {
         Ok(plan) => Ok((report, Some(plan))),
         Err(error) => {
