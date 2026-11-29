@@ -89,6 +89,141 @@ fn a_changed_export_inventory_stops_a_staged_update_before_activation() {
 }
 
 #[test]
+fn reexport_verifies_the_original_files_even_when_an_update_replaces_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let selected = temp.path().join("export");
+    export_merged(&base, &selected, SilentProgress).unwrap();
+    install_update(&selected, "base.txt", b"PATCH");
+    let file = selected.join("base.txt");
+    for resume in [true, false] {
+        let output = temp.path().join(format!("copy-{resume}"));
+        fs::remove_file(&file).unwrap();
+        let preview = || ExportPreview::new(&selected, &output, resume, SilentProgress);
+        assert!(
+            preview()
+                .unwrap_err()
+                .to_string()
+                .contains("base.txt (missing)")
+        );
+
+        fs::write(&file, b"BASE").unwrap();
+        let checked = preview().unwrap();
+        fs::write(&file, b"EDIT").unwrap();
+        assert!(
+            checked
+                .export(SilentProgress)
+                .unwrap_err()
+                .to_string()
+                .contains("base.txt (changed)")
+        );
+        assert!(!output.exists());
+
+        fs::write(&file, b"BASE").unwrap();
+        let result = checked.export(SilentProgress).unwrap();
+        assert!(result.verify(SilentProgress).unwrap().issues.is_empty());
+        assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"PATCH");
+    }
+}
+
+#[test]
+fn incomplete_export_stops_a_confirmed_copy_or_update() {
+    struct MarkIncomplete(PathBuf);
+    impl MarkIncomplete {
+        fn write(&self) {
+            let mut inventory: serde_json::Value =
+                serde_json::from_slice(&fs::read(&self.0).unwrap()).unwrap();
+            inventory["complete"] = false.into();
+            fs::write(&self.0, serde_json::to_vec(&inventory).unwrap()).unwrap();
+        }
+    }
+    impl ExtractProgress for MarkIncomplete {
+        fn phase(&self, phase: &str) {
+            if phase == "Activating update" {
+                self.write();
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let pkg = Pkg::new(update("01.09", "base.txt", b"PATCH")).unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    let manifest = output.join(super::super::directory::MANIFEST);
+    let original = fs::read(&manifest).unwrap();
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let plan = install::plan(&pkg, &output).unwrap();
+    let copy = temp.path().join("copy");
+    let reexport = ExportPreview::from_target(target.clone(), &copy, true, SilentProgress).unwrap();
+    let change = MarkIncomplete(manifest.clone());
+    change.write();
+    assert!(
+        reexport
+            .export(SilentProgress)
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete")
+    );
+    assert!(!copy.exists());
+    let error = target
+        .apply_update(&pkg, &plan, SilentProgress)
+        .unwrap_err();
+    assert!(error.to_string().contains("incomplete"));
+    assert!(!temp.path().join(".export.orbis-install").exists());
+
+    fs::write(manifest, original).unwrap();
+    let error = target.apply_update(&pkg, &plan, change).unwrap_err();
+    assert!(error.to_string().contains("incomplete"), "{error}");
+    assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"BASE");
+    assert!(!temp.path().join("export-UPDATE").exists());
+    let status = install::status(&output, SilentProgress).unwrap();
+    assert!(
+        status.active_version.is_none() && !status.pending_recovery && status.issues.is_empty()
+    );
+}
+
+#[test]
+fn rollback_rechecks_the_selected_inventory_after_hashing_the_update() {
+    struct SyncInventory {
+        original: PathBuf,
+        replacement: PathBuf,
+        synced: AtomicBool,
+    }
+    impl ExtractProgress for SyncInventory {
+        fn bytes_processed(&self, _: u64) {
+            if !self.synced.swap(true, Ordering::Relaxed) {
+                fs::copy(&self.replacement, &self.original).unwrap();
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let selected = temp.path().join("export");
+    let replacement = temp.path().join("other");
+    export_merged(&base, &selected, SilentProgress).unwrap();
+    fs::write(base.join("extra"), b"NEW").unwrap();
+    export_merged(&base, &replacement, SilentProgress).unwrap();
+    install_update(&selected, "base.txt", b"PATCH");
+    let target = GameTarget::from_export(install::inspect_export(&selected).unwrap().unwrap());
+    let (_, plan) = target.status_with_rollback(&SilentProgress).unwrap();
+    let progress = SyncInventory {
+        original: selected.join(super::super::directory::MANIFEST),
+        replacement: replacement.join(super::super::directory::MANIFEST),
+        synced: AtomicBool::new(false),
+    };
+    let error = plan.unwrap().apply(&selected, &progress).unwrap_err();
+    assert!(progress.synced.load(Ordering::Relaxed));
+    assert!(error.to_string().contains("inventory changed"), "{error}");
+    let status = install::status(&selected, SilentProgress).unwrap();
+    assert_eq!(status.active_version.as_deref(), Some("01.09"));
+    assert_eq!(status.rollback, "base");
+    assert_eq!(
+        fs::read(temp.path().join("export-UPDATE/base.txt")).unwrap(),
+        b"PATCH"
+    );
+}
+
+#[test]
 fn new_destination_shortfall_skips_update_and_source_hashing() {
     struct NoHashing;
     impl ExtractProgress for NoHashing {
@@ -101,7 +236,7 @@ fn new_destination_shortfall_skips_update_and_source_hashing() {
     install_update(&base, "base.txt", b"PATCH");
     let output = temp.path().join("merged");
     let location = storage::Layout::open(&base).unwrap();
-    let prepared = PreparedExport::new(&location, output.clone(), &NoHashing).unwrap();
+    let prepared = PreparedExport::new(&location, None, output.clone(), &NoHashing).unwrap();
     for resume in [false, true] {
         let mut filesystem = prepared.filesystem_plan(temp.path()).unwrap();
         filesystem.available_bytes = filesystem.required_free_bytes - 123;
@@ -111,7 +246,7 @@ fn new_destination_shortfall_skips_update_and_source_hashing() {
         assert_eq!(estimate.plan.filesystem.shortfall_bytes(), 123);
         assert!(manifest.is_none());
         let preview = ExportPreview {
-            base: base.clone(),
+            base: GameTarget::open(base.clone()),
             resume,
             estimate,
             manifest,

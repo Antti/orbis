@@ -207,7 +207,7 @@ fn passcode_unlocks_inspection_and_extraction_and_wrong_values_never_fall_back()
 fn export_preview(base: &Path, output: &Path, resume: bool) -> Box<install::ExportPreview> {
     let Outcome::ExportPreview(plan) = run(
         Operation::PreviewExport {
-            base: base.into(),
+            base: install::GameTarget::open(base.into()),
             output: output.into(),
             resume,
         },
@@ -285,7 +285,7 @@ fn export_previews_resumes_and_verifies_without_a_package_or_source_changes() {
     assert!(
         run(
             Operation::PreviewExport {
-                base,
+                base: install::GameTarget::open(base),
                 output: output.clone(),
                 resume: true
             },

@@ -291,7 +291,7 @@ fn run_install<R: AsRef<[u8]> + Sync>(
     progress: impl ExtractProgress,
 ) -> Result<InstallPlan> {
     let layout = Layout::open(&target.path)?;
-    target.check_layout(&layout)?;
+    target.check_complete_export(&layout)?;
     if let Some(preview) = preview {
         preview.check_target(&layout, pkg.header().content_id())?;
     }
@@ -306,7 +306,7 @@ fn run_install<R: AsRef<[u8]> + Sync>(
         ));
     }
     plan.check_space()?;
-    target.check_layout(&layout)?;
+    target.check_complete_export(&layout)?;
     match mode {
         InstallMode::Separate => install_separate(pkg, layout, plan, target, progress),
         InstallMode::Merge => merge::install_planned(pkg, layout, plan, progress),
@@ -501,7 +501,7 @@ fn install_separate<R: AsRef<[u8]> + Sync>(
         // Do not interrupt the short activation sequence. Journal recovery is used
         // if the process exits or an I/O operation fails during these renames.
         progress.phase("Activating update");
-        target.check_layout(&location)?;
+        target.check_complete_export(&location)?;
         location.activate(&progress)
     })();
     if let Err(error) = result {

@@ -79,16 +79,29 @@ impl GameTarget {
 
     /// Check that the path still refers to the export selected for this operation.
     pub fn validate_selection(&self) -> Result<()> {
+        self.selection_completion().map(|_| ())
+    }
+
+    fn selection_completion(&self) -> Result<Option<bool>> {
         if let Some(export) = self.opened_export() {
             let dir = cap_std::fs::Dir::open_ambient_dir(&self.path, cap_std::ambient_authority())?;
-            export.check_installation_folder(&dir)?;
+            return export.installation_completion(&dir);
+        }
+        Ok(None)
+    }
+
+    /// Installing or re-exporting needs a complete copy. Recovery can use an incomplete one.
+    pub fn validate_complete_export(&self) -> Result<()> {
+        if let Some(export) = self.opened_export() {
+            let dir = cap_std::fs::Dir::open_ambient_dir(&self.path, cap_std::ambient_authority())?;
+            export.require_complete(&dir)?;
         }
         Ok(())
     }
 
-    pub(super) fn check_layout(&self, layout: &Layout) -> Result<()> {
+    pub(super) fn check_complete_export(&self, layout: &Layout) -> Result<()> {
         if let Some(export) = self.opened_export() {
-            export.check_installation_folder(&layout.base_dir()?)?;
+            export.require_complete(&layout.base_dir()?)?;
         }
         Ok(())
     }
@@ -124,9 +137,21 @@ impl GameTarget {
         &self,
         progress: &impl ExtractProgress,
     ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
+        self.clone().refresh_status(progress)
+    }
+
+    /// Refresh both the installation status and the selected export's completion flag.
+    pub fn refresh_status(
+        &mut self,
+        progress: &impl ExtractProgress,
+    ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
         self.validate_selection()?;
-        let result = scan(&self.path, self.update.as_ref(), progress, true)?;
-        self.validate_selection()?;
+        let result = scan(self, progress, true)?;
+        if let Some(complete) = self.selection_completion()?
+            && let Some(export) = &mut self.export
+        {
+            Arc::make_mut(export).set_completion(complete);
+        }
         Ok(result)
     }
 
@@ -139,7 +164,9 @@ impl GameTarget {
         } else {
             Layout::open_for_write(&self.path)
         }?;
-        self.check_layout(&layout)?;
+        if let Some(export) = self.opened_export() {
+            export.installation_completion(&layout.base_dir()?)?;
+        }
         Ok(layout)
     }
 
@@ -161,7 +188,7 @@ impl GameTarget {
 }
 
 pub fn status(base: &Path, progress: impl ExtractProgress) -> Result<InstallationStatus> {
-    Ok(scan(base, None, &progress, false)?.0)
+    Ok(scan(&GameTarget::open(base.to_owned()), &progress, false)?.0)
 }
 
 /// Returns the status and an optional separate rollback from the same verified scan.
@@ -169,21 +196,20 @@ pub fn status_with_rollback(
     base: &Path,
     progress: impl ExtractProgress,
 ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
-    scan(base, None, &progress, true)
+    scan(&GameTarget::open(base.to_owned()), &progress, true)
 }
 
 fn scan(
-    base: &Path,
-    update: Option<&ContentId>,
+    target: &GameTarget,
     progress: &impl ExtractProgress,
     prepare_rollback: bool,
 ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
-    if let Some(report) = super::merge::status(base, update, progress)? {
+    if let Some(report) = super::merge::status(&target.path, target.update.as_ref(), progress)? {
         return Ok((report, None));
     }
-    let layout = Layout::inspect(base)?;
+    let layout = Layout::inspect(&target.path)?;
     let (base_dir, metadata) = layout.original_base()?;
-    if let Some(id) = update {
+    if let Some(id) = &target.update {
         super::compatibility::check_identity(id, &metadata.title_id, &metadata.content_id)?;
     }
     let mut report = InstallationStatus {
@@ -338,6 +364,7 @@ fn scan(
         report.base_version.clone(),
         active,
         previous,
+        target.export.clone(),
     ) {
         Ok(plan) => Ok((report, Some(plan))),
         Err(error) => {

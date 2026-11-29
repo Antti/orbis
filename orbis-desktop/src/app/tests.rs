@@ -542,6 +542,65 @@ fn reopening_a_base_only_export_keeps_its_separate_update_and_rollback_accessibl
 }
 
 #[test]
+fn refresh_rediscovers_an_export_after_its_drive_returns() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let selected = temp.path().join("export");
+    let detached = temp.path().join("detached");
+    install::export_merged(&base, &selected, SilentProgress).unwrap();
+    let mut app = OrbisApp::default();
+    app.open(selected.clone());
+    finish(&mut app);
+
+    fs::rename(&selected, &detached).unwrap();
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    assert!(app.notice.as_ref().unwrap().needs_attention());
+    click(&mut app, "Done");
+    fs::rename(detached, selected).unwrap();
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert_eq!(
+        app.notice.as_ref().unwrap().title,
+        "Export complete and verified"
+    );
+}
+
+#[test]
+fn installation_status_refresh_updates_actions_when_export_completion_changes() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let selected = temp.path().join("export");
+    install::export_merged(&base, &selected, SilentProgress).unwrap();
+    let manifest = selected.join(".orbis-export.json");
+    let mut inventory: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let mut app = OrbisApp::default();
+    app.open(selected);
+    finish(&mut app);
+    click(&mut app, "Installation status…");
+    finish(&mut app);
+    for complete in [false, true] {
+        inventory["complete"] = complete.into();
+        fs::write(&manifest, serde_json::to_vec(&inventory).unwrap()).unwrap();
+        click(&mut app, "Refresh");
+        finish(&mut app);
+        let tree = frame(&mut app, Default::default());
+        for label in ["Install update…", "Export this game…"] {
+            assert_eq!(
+                tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
+                complete,
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
 fn replacing_an_opened_export_requires_refresh_before_checking_the_new_directory() {
     use orbis_cli::{SilentProgress, install};
     let temp = tempfile::tempdir().unwrap();

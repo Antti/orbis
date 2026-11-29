@@ -263,7 +263,9 @@ impl OrbisApp {
                 ui.label(muted(ui, "Full verification reads the package and checks stored hashes, supported HMACs, and file readability. Metadata only excludes game data. Missing checks produce an incomplete result.").size(13.0));
             }
             Action::Extract => {
-                if folder_picker(ui, frame, "Destination", &mut self.parent) {
+                if let Some(path) = folder_picker(ui, frame, "Destination", self.parent.as_deref())
+                {
+                    self.parent = Some(path);
                     self.notice = None;
                 }
                 ui.horizontal(|ui| {
@@ -304,8 +306,10 @@ impl OrbisApp {
                 }
                 ui.add_space(5.0);
                 if let UpdateBase::Pick(base) = &mut self.base
-                    && folder_picker(ui, frame, "Extracted base game", base)
+                    && let Some(path) =
+                        folder_picker(ui, frame, "Extracted base game", base.as_deref())
                 {
+                    *base = Some(path);
                     self.update_target_changed();
                 }
                 if let Some(plan) = self.update_target.preview() {
@@ -615,8 +619,8 @@ pub(super) fn folder_picker(
     ui: &mut egui::Ui,
     frame: &eframe::Frame,
     label: &str,
-    path: &mut Option<PathBuf>,
-) -> bool {
+    path: Option<&Path>,
+) -> Option<PathBuf> {
     let clicked = ui
         .horizontal(|ui| {
             ui.label(heading(label, 13.0));
@@ -642,11 +646,10 @@ pub(super) fn folder_picker(
             .set_title(label)
             .pick_folder()
     {
-        *path = Some(folder);
         ui.ctx().request_repaint();
-        return true;
+        return Some(folder);
     }
-    false
+    None
 }
 
 pub(super) fn warning(ui: &mut egui::Ui, message: &str) {

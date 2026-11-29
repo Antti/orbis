@@ -1,5 +1,5 @@
 //! Materialize the installed base/update overlay as an independent directory.
-use super::{Result, directory::ExportManifest, invalid, storage};
+use super::{GameTarget, OpenedExport, Result, directory::ExportManifest, invalid, storage};
 use crate::inventory::FileRecord;
 use crate::{
     ExtractError, ExtractProgress,
@@ -66,7 +66,14 @@ impl ExportEstimate {
         resume: bool,
         progress: impl ExtractProgress,
     ) -> Result<Self> {
-        Ok(prepare_preview(base, output, resume, false, &progress)?.0)
+        Ok(prepare_preview(
+            &GameTarget::open(base.to_owned()),
+            output,
+            resume,
+            false,
+            &progress,
+        )?
+        .0)
     }
 }
 
@@ -99,16 +106,21 @@ pub fn plan_export_with_resume(
 }
 
 fn prepare_preview(
-    base: &Path,
+    base: &GameTarget,
     output: &Path,
     resume: bool,
     for_confirmation: bool,
     progress: &impl ExtractProgress,
 ) -> Result<(ExportEstimate, Option<ExportManifest>)> {
     check_cancelled(progress)?;
-    let location = storage::Layout::open(base)?;
+    let location = storage::Layout::open(&base.path)?;
     let destination = destination(&location, output, resume)?;
-    let prepared = PreparedExport::new(&location, destination.path(), progress)?;
+    let prepared = PreparedExport::new(
+        &location,
+        base.opened_export(),
+        destination.path(),
+        progress,
+    )?;
     if resume && storage::exists(&destination.parent, &destination.name)? {
         prepared.verify_update(progress)?;
         let manifest = prepared.source_manifest(progress)?;
@@ -128,7 +140,7 @@ fn prepare_preview(
 /// together with the destination and publication mode selected by the caller.
 #[derive(Debug)]
 pub struct ExportPreview {
-    base: PathBuf,
+    base: GameTarget,
     resume: bool,
     estimate: ExportEstimate,
     manifest: Option<ExportManifest>,
@@ -141,9 +153,25 @@ impl ExportPreview {
         resume: bool,
         progress: impl ExtractProgress,
     ) -> Result<Self> {
-        let (estimate, manifest) = prepare_preview(base, output, resume, true, &progress)?;
+        Self::from_target(GameTarget::open(base.to_owned()), output, resume, progress)
+    }
+
+    /// Keep the selected export bound to this preview and its confirmed copy.
+    pub fn from_target(
+        mut base: GameTarget,
+        output: &Path,
+        resume: bool,
+        progress: impl ExtractProgress,
+    ) -> Result<Self> {
+        if base.opened_export().is_none()
+            && let Some(export) = super::inspect_export(&base.path)?
+        {
+            base = GameTarget::from_export(export);
+        }
+        let (estimate, manifest) = prepare_preview(&base, output, resume, true, &progress)?;
+        base.validate_complete_export()?;
         Ok(Self {
-            base: base.to_owned(),
+            base,
             resume,
             estimate,
             manifest,
@@ -206,7 +234,7 @@ pub fn export_merged<P: ExtractProgress>(
     output: &Path,
     progress: P,
 ) -> Result<ExportReport> {
-    export_impl(base, output, progress, false, None).map(|exported| exported.into_report())
+    export_for_verification(base, output, false, progress).map(|exported| exported.into_report())
 }
 
 /// Export directly into a resumable directory. The output is visible while
@@ -216,7 +244,7 @@ pub fn resume_export<P: ExtractProgress>(
     output: &Path,
     progress: P,
 ) -> Result<ExportReport> {
-    export_impl(base, output, progress, true, None).map(|exported| exported.into_report())
+    export_for_verification(base, output, true, progress).map(|exported| exported.into_report())
 }
 
 /// Export while retaining the directory handle and expected manifest for an
@@ -228,11 +256,17 @@ pub fn export_for_verification(
     resume: bool,
     progress: impl ExtractProgress,
 ) -> Result<ExportedDirectory> {
-    export_impl(base, output, progress, resume, None)
+    export_impl(
+        &GameTarget::open(base.to_owned()),
+        output,
+        progress,
+        resume,
+        None,
+    )
 }
 
 fn export_impl<P: ExtractProgress>(
-    base: &Path,
+    base: &GameTarget,
     output: &Path,
     progress: P,
     resume: bool,
@@ -240,11 +274,16 @@ fn export_impl<P: ExtractProgress>(
 ) -> Result<ExportedDirectory> {
     check_cancelled(&progress)?;
     // Validate the destination before creating the state directory/lock.
-    let preview = storage::Layout::open(base)?;
-    let destination = destination(&preview, output, resume)?;
-    drop(preview);
-    let location = storage::Layout::open_for_write(base)?;
-    let mut prepared = PreparedExport::new(&location, destination.path(), &progress)?;
+    let location = storage::Layout::open(&base.path)?;
+    base.check_complete_export(&location)?;
+    let destination = destination(&location, output, resume)?;
+    let location = location.lock_for_write()?;
+    let mut prepared = PreparedExport::new(
+        &location,
+        base.opened_export(),
+        destination.path(),
+        &progress,
+    )?;
     if !resume || !storage::exists(&destination.parent, &destination.name)? {
         prepared
             .filesystem_plan(&destination.parent_path)?
@@ -262,6 +301,7 @@ fn export_impl<P: ExtractProgress>(
                 "The game or destination changed after the preview. Check the export again.",
             ));
         }
+        base.validate_complete_export()?;
         if resume {
             let (dir, manifest) = resume::run(&prepared, &destination, manifest, &progress)?;
             return Ok(ExportedDirectory::new(prepared.report, dir, manifest));

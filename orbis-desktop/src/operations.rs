@@ -106,7 +106,7 @@ pub enum Operation {
         metadata_only: bool,
     },
     PreviewExport {
-        base: PathBuf,
+        base: install::GameTarget,
         output: PathBuf,
         resume: bool,
     },
@@ -335,7 +335,7 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             output,
             resume,
         } => Ok(Outcome::ExportPreview(Box::new(
-            install::ExportPreview::new(&base, &output, resume, progress)?,
+            install::ExportPreview::from_target(base, &output, resume, progress)?,
         ))),
         Operation::Export(preview) => export(&preview, progress),
         Operation::VerifyExport(mut opened) => Ok(Outcome::ExportVerified {
@@ -392,8 +392,8 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
     }
 }
 
-fn check_game(target: install::GameTarget, progress: &impl ExtractProgress) -> Result<Outcome> {
-    let (status, rollback) = target.status_with_rollback(progress)?;
+fn check_game(mut target: install::GameTarget, progress: &impl ExtractProgress) -> Result<Outcome> {
+    let (status, rollback) = target.refresh_status(progress)?;
     Ok(Outcome::GameStatus {
         target,
         status: Box::new(status),
@@ -433,7 +433,7 @@ fn preview_update(
             Outcome::Preview(install::plan_with_mode(&pkg, &target.path, mode, progress)?)
         }
     };
-    target.validate_selection()?;
+    target.validate_complete_export()?;
     Ok(outcome)
 }
 

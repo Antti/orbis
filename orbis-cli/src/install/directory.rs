@@ -108,26 +108,46 @@ impl OpenedExport {
         Ok(())
     }
 
-    pub(super) fn check_installation_folder(&self, dir: &Dir) -> Result<()> {
+    fn selected_manifest(&self, dir: &Dir) -> Result<ExportManifest> {
         self.check_identity(dir)?;
-        // Installation state and rollback are independent of a damaged export manifest.
-        if let Ok(summary) = self.summary() {
-            summary.check(&read_manifest(dir)?)?;
+        let summary = self
+            .summary()
+            .map_err(|_| invalid("Use Refresh to reopen the repaired export manifest."))?;
+        let manifest = read_manifest(dir)?;
+        summary.check(&manifest)?;
+        Ok(manifest)
+    }
+
+    // Recovery is also available for an export opened with an unreadable manifest.
+    pub(super) fn installation_completion(&self, dir: &Dir) -> Result<Option<bool>> {
+        if self.summary.is_err() {
+            self.check_identity(dir)?;
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(self.selected_manifest(dir)?.complete))
+    }
+
+    pub(super) fn require_complete(&self, dir: &Dir) -> Result<ExportManifest> {
+        let manifest = self.selected_manifest(dir)?;
+        if !manifest.complete {
+            return Err(invalid(
+                "The selected export is incomplete. Resume the export before using it as a base game.",
+            ));
+        }
+        Ok(manifest)
+    }
+
+    pub(super) fn set_completion(&mut self, complete: bool) {
+        if let Ok(summary) = &mut self.summary {
+            summary.complete = complete;
+        }
     }
 
     pub fn verify(&mut self, progress: impl ExtractProgress) -> Result<DirectoryReport> {
         let dir = Dir::open_ambient_dir(&self.path, ambient_authority())?;
-        self.check_identity(&dir)?;
-        let manifest = read_manifest(&dir)?;
-        let summary = self
-            .summary
-            .as_mut()
-            .map_err(|_| invalid("Use Refresh to reopen the repaired export manifest."))?;
-        summary.check(&manifest)?;
+        let manifest = self.selected_manifest(&dir)?;
         let report = verify_at_path(&self.path, &dir, &manifest, &progress)?;
-        summary.complete = report.complete;
+        self.set_completion(report.complete);
         Ok(report)
     }
 }
@@ -210,7 +230,7 @@ pub fn verify_directory(path: &Path, progress: impl ExtractProgress) -> Result<D
     verify_at_path(path, &dir, &manifest, &progress)
 }
 
-fn verify_at_path(
+pub(super) fn verify_at_path(
     path: &Path,
     dir: &Dir,
     manifest: &ExportManifest,

@@ -122,7 +122,9 @@ impl OrbisApp {
         if refresh {
             match folder {
                 FolderView::Game(game) => self.refresh_game(game.target.clone()),
-                FolderView::Export(info) => self.open_game(info.path().to_owned()),
+                FolderView::Export(info) => {
+                    self.start(Operation::OpenFolder(info.path().to_owned()))
+                }
             }
             return;
         }
@@ -224,7 +226,6 @@ impl OrbisApp {
             .opened_export()
             .is_none_or(|e| e.summary().is_ok_and(|s| s.complete));
         let target = game.target.clone();
-        let base = target.path.clone();
         let state = game.status.as_ref().map(|s| (s.mode, s.pending_recovery));
         let healthy = game.status.as_ref().is_some_and(|s| {
             s.issues.is_empty() && s.unmanaged_directories.is_empty() && s.modified_files.is_empty()
@@ -271,7 +272,7 @@ impl OrbisApp {
                     return;
                 }
                 if usable_base && ui.button("Export this game…").clicked() {
-                    self.export = Some(tools::ExportState::from_base(base.clone()));
+                    self.export = Some(tools::ExportState::from_base(game.target.clone()));
                 }
                 if let Some(plan) = &game.rollback {
                     let target = if plan.restores_base() {

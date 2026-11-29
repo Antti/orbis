@@ -3,7 +3,7 @@ use super::*;
 use crate::theme::{self, heading, muted};
 
 pub(super) struct ExportState {
-    base: Option<PathBuf>,
+    base: Option<GameTarget>,
     parent: Option<PathBuf>,
     name: String,
     resume: bool,
@@ -23,7 +23,7 @@ impl Default for ExportState {
 }
 
 impl ExportState {
-    pub(super) fn from_base(base: PathBuf) -> Self {
+    pub(super) fn from_base(base: GameTarget) -> Self {
         Self {
             base: Some(base),
             ..Self::default()
@@ -207,8 +207,21 @@ impl OrbisApp {
         ui.label(muted(ui, "Copy an original base and its managed separate update into one independent folder. With no installed update, export the base alone."));
         ui.add_space(10.0);
         let state = self.export.as_mut().unwrap();
-        let mut changed = folder_picker(ui, frame, "Original base game", &mut state.base);
-        changed |= folder_picker(ui, frame, "Export destination", &mut state.parent);
+        let mut changed = false;
+        if let Some(path) = folder_picker(
+            ui,
+            frame,
+            "Original base game",
+            state.base.as_ref().map(|base| base.path.as_path()),
+        ) {
+            state.base = Some(GameTarget::open(path));
+            changed = true;
+        }
+        if let Some(path) = folder_picker(ui, frame, "Export destination", state.parent.as_deref())
+        {
+            state.parent = Some(path);
+            changed = true;
+        }
         ui.horizontal(|ui| {
             ui.label("Folder name");
             changed |= ui.text_edit_singleline(&mut state.name).changed();
@@ -380,7 +393,7 @@ mod tests {
         }
         click(&mut app, "Export this game…");
         let export = app.export.as_mut().unwrap();
-        assert_eq!(export.base.as_ref(), Some(&base));
+        assert_eq!(export.base.as_ref().unwrap().path, base);
         assert!(export.parent.is_none() && export.preview.is_none());
         export.parent = Some(temp.path().to_owned());
         click(&mut app, "Check export");
@@ -418,6 +431,57 @@ mod tests {
     }
 
     #[test]
+    fn reexport_keeps_the_selected_copy_through_preview_and_confirmation() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::common::base_game(temp.path());
+        let selected = temp.path().join("export");
+        let replacement = temp.path().join("replacement");
+        let original = temp.path().join("original");
+        for dir in [&selected, &replacement] {
+            orbis_cli::install::export_merged(&base, dir, SilentProgress).unwrap();
+        }
+        let swap = || {
+            fs::rename(&selected, &original).unwrap();
+            fs::rename(&replacement, &selected).unwrap();
+        };
+        let mut app = OrbisApp::default();
+        app.open(selected.clone());
+        finish(&mut app);
+        click(&mut app, "Installation status…");
+        finish(&mut app);
+        click(&mut app, "Export this game…");
+        app.export.as_mut().unwrap().parent = Some(temp.path().into());
+
+        swap();
+        click(&mut app, "Check export");
+        finish(&mut app);
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .details
+                .contains("folder changed")
+        );
+        click(&mut app, "Done");
+        fs::rename(&selected, &replacement).unwrap();
+        fs::rename(&original, &selected).unwrap();
+        click(&mut app, "Check export");
+        finish(&mut app);
+        swap();
+        click(&mut app, "Export and verify");
+        finish(&mut app);
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .details
+                .contains("folder changed")
+        );
+        assert!(!temp.path().join("merged-game").exists());
+        assert!(!temp.path().join(".export.orbis-install").exists());
+    }
+
+    #[test]
     fn choosing_another_drive_rechecks_the_new_parent_with_the_same_settings() {
         let temp = tempfile::tempdir().unwrap();
         let base = crate::common::base_game(temp.path());
@@ -428,7 +492,7 @@ mod tests {
             let preview =
                 ExportPreview::new(&base, &temp.path().join(name), resume, SilentProgress).unwrap();
             let mut state = ExportState {
-                base: Some(base.clone()),
+                base: Some(GameTarget::open(base.clone())),
                 parent: Some(temp.path().to_owned()),
                 name: name.into(),
                 resume,
@@ -442,7 +506,7 @@ mod tests {
             else {
                 panic!("choosing a destination must start a new check");
             };
-            assert_eq!(selected, base);
+            assert_eq!(selected.path, base);
             assert_eq!(output, next.join(name));
             assert_eq!(selected_resume, resume);
             assert!(state.preview.is_none());
@@ -462,7 +526,7 @@ mod tests {
         .unwrap();
         let mut app = OrbisApp {
             export: Some(ExportState {
-                base: Some(base),
+                base: Some(GameTarget::open(base)),
                 parent: Some(temp.path().to_owned()),
                 preview: Some(Box::new(preview)),
                 ..ExportState::default()

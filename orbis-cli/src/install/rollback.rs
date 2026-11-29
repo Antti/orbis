@@ -26,6 +26,7 @@ pub struct SeparateRollback {
     base_version: String,
     active: VerifiedUpdate,
     previous: Option<VerifiedUpdate>,
+    export: Option<std::sync::Arc<OpenedExport>>,
 }
 
 impl SeparateRollback {
@@ -35,6 +36,7 @@ impl SeparateRollback {
         base_version: String,
         active: VerifiedUpdate,
         previous: Option<Manifest>,
+        export: Option<std::sync::Arc<OpenedExport>>,
     ) -> Result<Self> {
         Ok(Self {
             base_path: layout.parent_path.join(&layout.base),
@@ -42,6 +44,7 @@ impl SeparateRollback {
             base_version,
             active,
             previous: previous.map(VerifiedUpdate::from_manifest).transpose()?,
+            export,
         })
     }
 
@@ -133,6 +136,9 @@ fn rollback_separate(
             return Err(invalid(
                 "The installation needs attention. Refresh the game folder to review its status.",
             ));
+        }
+        if let Some(export) = &expected.export {
+            export.installation_completion(&location.base_dir()?)?;
         }
     }
     if progress.is_cancelled() {
