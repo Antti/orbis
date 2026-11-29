@@ -381,9 +381,9 @@ fn dropped_export_shows_its_installed_version_and_checks_the_moved_copy_on_deman
     let Some(FolderView::Export(info)) = &app.folder else {
         panic!("expected an export")
     };
-    assert_eq!(info.path(), moved);
-    assert_eq!(info.summary().unwrap().version(), "01.12");
-    assert!(info.summary().unwrap().complete && app.notice.is_none());
+    assert_eq!(info.opened().path(), moved);
+    assert_eq!(info.opened().summary().unwrap().version(), "01.12");
+    assert!(info.opened().summary().unwrap().complete && app.notice.is_none());
     let view = frame(&mut app, Default::default());
     assert!(
         !view
@@ -455,7 +455,7 @@ fn invalid_and_unfinished_export_manifests_are_distinguished_from_game_installat
     click(&mut app, "Refresh");
     finish(&mut app);
     assert!(
-        matches!(&app.folder, Some(FolderView::Export(info)) if !info.summary().unwrap().complete)
+        matches!(&app.folder, Some(FolderView::Export(info)) if !info.opened().summary().unwrap().complete)
     );
     click(&mut app, "Verify files");
     finish(&mut app);
@@ -468,7 +468,7 @@ fn invalid_and_unfinished_export_manifests_are_distinguished_from_game_installat
     click(&mut app, "Verify files");
     finish(&mut app);
     assert!(
-        matches!(&app.folder, Some(FolderView::Export(info)) if info.summary().unwrap().complete)
+        matches!(&app.folder, Some(FolderView::Export(info)) if info.opened().summary().unwrap().complete)
     );
     assert!(!app.notice.as_ref().unwrap().needs_attention());
 }
@@ -644,6 +644,70 @@ fn refresh_discovers_a_manifest_copied_after_opening_a_plain_game() {
     assert_eq!(
         app.notice.as_ref().unwrap().title,
         "Export complete and verified"
+    );
+}
+
+#[test]
+fn refresh_after_install_discovers_an_export_and_keeps_the_required_edition() {
+    use crate::common;
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = common::base_game(temp.path());
+    let copy = temp.path().join("copy");
+    install::export_merged(&base, &copy, SilentProgress).unwrap();
+    let pkg = temp.path().join("update.pkg");
+    fs::write(&pkg, common::update("01.12", "next.txt", b"NEXT")).unwrap();
+    let mut app = OrbisApp::default();
+    app.open_package(pkg, UpdateBase::Game(GameTarget::open(base.clone())));
+    finish(&mut app);
+    click(&mut app, "Install update");
+    finish(&mut app);
+    click(&mut app, "Done");
+    finish(&mut app);
+    assert_eq!(
+        opened_game(&app)
+            .status
+            .as_ref()
+            .unwrap()
+            .active_version
+            .as_deref(),
+        Some("01.12")
+    );
+
+    fs::copy(
+        copy.join(".orbis-export.json"),
+        base.join(".orbis-export.json"),
+    )
+    .unwrap();
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert_eq!(
+        app.notice.as_ref().unwrap().title,
+        "Export complete and verified"
+    );
+    click(&mut app, "Done");
+    click(&mut app, "Installation status…");
+    finish(&mut app);
+    assert_eq!(opened_game(&app).status.as_ref().unwrap().rollback, "base");
+    click(&mut app, "Back");
+    click(&mut app, "Refresh");
+    finish(&mut app);
+
+    fs::write(
+        base.join("sce_sys/param.sfo"),
+        common::sfo("CUSA12345", "gd", "01.00"),
+    )
+    .unwrap();
+    click(&mut app, "Installation status…");
+    finish(&mut app);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .details
+            .contains("does not match")
     );
 }
 

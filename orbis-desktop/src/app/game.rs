@@ -5,8 +5,8 @@ use orbis_cli::install::{InstallationStatus, SeparateRollback};
 
 pub(super) enum FolderView {
     Uninspected(PathBuf),
-    Game(GameFolder),
-    Export(OpenedExport),
+    Game(Box<GameFolder>),
+    Export(ExportTarget),
 }
 
 impl FolderView {
@@ -14,7 +14,7 @@ impl FolderView {
         match self {
             Self::Uninspected(path) => path,
             Self::Game(game) => &game.target.path,
-            Self::Export(export) => export.path(),
+            Self::Export(export) => export.opened().path(),
         }
     }
 }
@@ -121,9 +121,7 @@ impl OrbisApp {
         });
         if back {
             self.folder = match self.folder.take() {
-                Some(FolderView::Game(game)) => {
-                    game.target.opened_export().cloned().map(FolderView::Export)
-                }
+                Some(FolderView::Game(game)) => game.target.export_target().map(FolderView::Export),
                 _ => None,
             };
             self.update_target = UpdateTargetState::Unchecked;
@@ -132,8 +130,11 @@ impl OrbisApp {
         if refresh {
             match folder {
                 FolderView::Game(game) => self.refresh_game(game.target.clone()),
-                FolderView::Uninspected(_) | FolderView::Export(_) => {
-                    self.start(Operation::OpenFolder(folder.path().to_owned()))
+                FolderView::Uninspected(path) => {
+                    self.start(Operation::OpenFolder(GameTarget::open(path.clone())))
+                }
+                FolderView::Export(export) => {
+                    self.start(Operation::OpenFolder(export.clone().into_game()))
                 }
             }
             return;
@@ -144,7 +145,7 @@ impl OrbisApp {
             FolderView::Game(game) => game.show(ui),
             FolderView::Export(info) => {
                 ui.add_space(12.0);
-                match info.summary() {
+                match info.opened().summary() {
                     Ok(summary) => {
                         ui.label(heading(&summary.title_id, 17.0));
                         metric(ui, "Export version", summary.version());
@@ -183,14 +184,14 @@ impl OrbisApp {
         self.export = None;
         self.update_target = UpdateTargetState::Unchecked;
         self.folder = Some(FolderView::Uninspected(base.clone()));
-        self.start(Operation::OpenFolder(base));
+        self.start(Operation::OpenFolder(GameTarget::open(base)));
     }
 
     pub(super) fn refresh_game(&mut self, target: GameTarget) {
         self.update_target = UpdateTargetState::Unchecked;
         self.set_game(target.clone(), None, None);
-        self.start(if target.is_path_only() {
-            Operation::OpenFolder(target.path)
+        self.start(if target.opened_export().is_none() {
+            Operation::OpenFolder(target)
         } else {
             Operation::CheckGame { target }
         });
@@ -202,12 +203,12 @@ impl OrbisApp {
         status: Option<Box<InstallationStatus>>,
         rollback: Option<SeparateRollback>,
     ) {
-        self.folder = Some(FolderView::Game(GameFolder {
+        self.folder = Some(FolderView::Game(Box::new(GameFolder {
             target,
             status,
             rollback,
             confirming_rollback: false,
-        }));
+        })));
     }
 
     pub(super) fn game_footer(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -217,14 +218,14 @@ impl OrbisApp {
             FolderView::Export(info) => {
                 let operation = ui
                     .horizontal_wrapped(|ui| {
-                        let summary = info.summary();
+                        let summary = info.opened().summary();
                         if summary.is_ok() && ui.add(theme::primary("Verify files")).clicked() {
                             Some(Operation::VerifyExport(info.clone()))
                         } else if summary.map_or(true, |s| s.is_base_only())
                             && ui.button("Installation status…").clicked()
                         {
                             Some(Operation::CheckGame {
-                                target: GameTarget::from_export(info.clone()),
+                                target: info.clone().into_game(),
                             })
                         } else {
                             None

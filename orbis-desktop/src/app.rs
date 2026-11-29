@@ -11,7 +11,7 @@ mod tools;
 mod update;
 mod view;
 use game::FolderView;
-use orbis_cli::install::{DirectoryReport, GameTarget, InstallMode, OpenedExport};
+use orbis_cli::install::{DirectoryReport, ExportTarget, GameTarget, InstallMode};
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},

@@ -23,7 +23,7 @@ mod status;
 mod storage;
 mod transaction;
 pub use rollback::{SeparateRollback, rollback, rollback_with_progress};
-pub use status::{GameTarget, InstallationStatus, status, status_with_rollback};
+pub use status::{ExportTarget, GameTarget, InstallationStatus, status, status_with_rollback};
 
 pub use export::{
     ExportEstimate, ExportPlan, ExportPreview, ExportReport, ExportedDirectory, ResumePlan,

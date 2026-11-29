@@ -118,8 +118,8 @@ pub enum Operation {
         resume: bool,
     },
     Export(Box<install::ExportPreview>),
-    VerifyExport(install::OpenedExport),
-    OpenFolder(PathBuf),
+    VerifyExport(install::ExportTarget),
+    OpenFolder(install::GameTarget),
     Extract {
         source: PackageSource,
         output: PathBuf,
@@ -208,7 +208,7 @@ pub enum OutputFolder {
 
 #[derive(Debug)]
 pub enum CheckedExport {
-    Opened(install::OpenedExport),
+    Opened(install::ExportTarget),
     Created(install::ExportReport),
 }
 
@@ -226,7 +226,7 @@ pub enum Outcome {
     UpdateTarget(std::result::Result<(), install::InstallError>),
     Verified(Box<VerificationReport>),
     ExportPreview(Box<install::ExportPreview>),
-    ExportOpened(install::OpenedExport),
+    ExportOpened(install::ExportTarget),
     ExportVerified {
         export: CheckedExport,
         report: install::DirectoryReport,
@@ -345,10 +345,11 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             report: opened.verify(progress)?,
             export: CheckedExport::Opened(opened),
         }),
-        Operation::OpenFolder(path) => {
-            match install::inspect_export_with_progress(&path, progress)? {
+        Operation::OpenFolder(target) => {
+            let target = target.rediscover_export(progress)?;
+            match target.export_target() {
                 Some(export) => Ok(Outcome::ExportOpened(export)),
-                None => check_game(install::GameTarget::open(path), progress),
+                None => check_game(target, progress),
             }
         }
         Operation::PreviewUpdate {

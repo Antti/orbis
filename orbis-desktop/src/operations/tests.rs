@@ -358,7 +358,13 @@ fn cancellation_during_export_verification_preserves_the_copy_and_reports_cancel
     assert!(error.details.contains("Export created"));
     assert!(output.join("base.txt").is_file());
     let error = run(
-        Operation::VerifyExport(install::inspect_export(&output).unwrap().unwrap()),
+        Operation::VerifyExport(
+            install::GameTarget::open(output.clone())
+                .bind_export(&SilentProgress)
+                .unwrap()
+                .export_target()
+                .unwrap(),
+        ),
         &CancelVerification(Default::default()),
     )
     .unwrap_err();
@@ -458,7 +464,11 @@ fn cancelling_while_reading_an_export_manifest_stops_folder_discovery() {
     data.resize(1024 * 1024, b' ');
     fs::write(manifest, &data).unwrap();
     let progress = CancelAfterRead::default();
-    let error = run(Operation::OpenFolder(folder), &progress).unwrap_err();
+    let error = run(
+        Operation::OpenFolder(install::GameTarget::open(folder)),
+        &progress,
+    )
+    .unwrap_err();
     assert!(error.cancelled, "{error:?}");
     assert!(progress.0.load(Ordering::Relaxed) < data.len() as u64);
 }
@@ -481,11 +491,15 @@ fn opening_an_export_reads_only_the_manifest_and_verification_detects_its_replac
     let output = temp.path().join("export");
     install::export_merged(&base, &output, SilentProgress).unwrap();
     let progress = ChangeManifest(output.join(".orbis-export.json"));
-    let opened = run(Operation::OpenFolder(output.clone()), &progress).unwrap();
+    let opened = run(
+        Operation::OpenFolder(install::GameTarget::open(output.clone())),
+        &progress,
+    )
+    .unwrap();
     let Outcome::ExportOpened(info) = opened else {
         panic!("expected an export")
     };
-    assert!(info.summary().unwrap().complete);
+    assert!(info.opened().summary().unwrap().complete);
     let error = run(Operation::VerifyExport(info), &progress).unwrap_err();
     assert!(error.details.contains("export manifest changed"));
 }

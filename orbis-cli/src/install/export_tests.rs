@@ -286,6 +286,77 @@ fn verifier_checks_manifest_contents_after_scanning_even_when_file_metadata_matc
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn discovery_rejects_a_replaced_directory_even_when_its_manifest_is_damaged() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    for damaged in [false, true] {
+        let output = temp.path().join(format!("selected-{damaged}"));
+        let other = temp.path().join(format!("other-{damaged}"));
+        export_merged(&base, &output, SilentProgress).unwrap();
+        export_merged(&base, &other, SilentProgress).unwrap();
+        if damaged {
+            fs::write(output.join(install::directory::MANIFEST), b"{").unwrap();
+        }
+        pad_export_manifest(&output);
+        let swap = || {
+            fs::rename(&output, temp.path().join(format!("old-{damaged}"))).unwrap();
+            fs::rename(&other, &output).unwrap();
+        };
+        let progress = DuringManifestRead::new(
+            "Reading export manifest",
+            ManifestReadAction::Replace(&swap),
+        );
+        let error = install::inspect_export_with_progress(&output, &progress).unwrap_err();
+        assert!(error.to_string().contains("folder changed"), "{error}");
+        assert!(
+            install::inspect_export(&output)
+                .unwrap()
+                .unwrap()
+                .summary()
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn timestamp_preserving_edit_during_the_final_read_blocks_verification_and_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base_game(temp.path()), &output, SilentProgress).unwrap();
+    pad_export_manifest(&output);
+    let path = output.join(install::directory::MANIFEST);
+    let original = fs::read_to_string(&path).unwrap();
+    let changed = original.replace("01.00", "01.01");
+    assert_ne!(original, changed);
+    let rewrite = || {
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, &changed).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    let progress = |phase| DuringManifestRead::new(phase, ManifestReadAction::Replace(&rewrite));
+    let error =
+        install::verify_directory(&output, progress("Verifying exported files")).unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
+
+    fs::write(&path, original.as_bytes()).unwrap();
+    let pkg = Pkg::new(update("01.09", "base.txt", b"PATCH")).unwrap();
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let plan = install::plan(&pkg, &output).unwrap();
+    let error = target
+        .apply_update(&pkg, &plan, progress("Activating update"))
+        .unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
+    assert!(!temp.path().join("export-UPDATE").exists());
+    assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"BASE");
+}
+
 #[test]
 fn manifest_edited_during_final_read_cannot_receive_a_verification_report() {
     let temp = tempfile::tempdir().unwrap();
@@ -440,6 +511,35 @@ fn incomplete_export_stops_a_confirmed_copy_or_update() {
     assert!(
         status.active_version.is_none() && !status.pending_recovery && status.issues.is_empty()
     );
+}
+
+#[test]
+fn repairing_a_damaged_manifest_during_rollback_keeps_the_active_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base_game(temp.path()), &output, SilentProgress).unwrap();
+    install_update(&output, "base.txt", b"PATCH");
+    let path = output.join(install::directory::MANIFEST);
+    let repaired = temp.path().join("repaired.json");
+    fs::rename(&path, &repaired).unwrap();
+    fs::write(&path, b"{").unwrap();
+    pad_export_manifest(&output);
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let (_, rollback) = target.status_with_rollback(&SilentProgress).unwrap();
+    let repair = || {
+        fs::rename(&path, temp.path().join("damaged.json")).unwrap();
+        fs::rename(&repaired, &path).unwrap();
+    };
+    let progress = DuringManifestRead::new(
+        "Reading export manifest",
+        ManifestReadAction::Replace(&repair),
+    );
+    let error = rollback.unwrap().apply(&output, progress).unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
+    let status = install::status(&output, SilentProgress).unwrap();
+    assert_eq!(status.active_version.as_deref(), Some("01.09"));
+    assert_eq!(status.rollback, "base");
+    assert!(!status.pending_recovery);
 }
 
 #[test]

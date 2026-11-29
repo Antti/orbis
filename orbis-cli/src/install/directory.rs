@@ -124,33 +124,28 @@ impl OpenedExport {
         self.summary.as_ref().map_err(Arc::as_ref)
     }
 
-    fn check_identity(&self, dir: &Dir) -> Result<()> {
-        if directory_identity(dir)? != self.identity {
-            return Err(invalid(
-                "The export folder changed. Use Refresh on the Exported game screen to select the current copy.",
-            ));
-        }
-        Ok(())
-    }
-
     fn selected_manifest(
         &self,
         dir: &Dir,
         progress: &impl ExtractProgress,
     ) -> Result<ExportManifest> {
-        self.check_identity(dir)?;
+        check_export_identity(dir, self.identity)?;
         let summary =
             self.summary
                 .as_ref()
                 .map_err(|source| InstallError::UnreadableExportManifest {
                     source: Arc::clone(source),
                 })?;
-        let snapshot = ManifestSnapshot::read(dir, progress).map_err(unreadable_manifest)?;
-        // The fingerprint binds every validated inventory field except completion.
-        summary.check(&snapshot.manifest, progress)?;
-        let current = Dir::open_ambient_dir(&self.path, ambient_authority())?;
-        self.check_identity(&current)?;
-        snapshot.confirm(&current)
+        with_current_manifest(
+            dir,
+            progress,
+            || reopen_export(&self.path, self.identity),
+            |read| {
+                let manifest = read.map_err(unreadable_manifest)?;
+                summary.check(&manifest, progress)?;
+                Ok(manifest)
+            },
+        )?
     }
 
     // Recovery is also available for an export opened with an unreadable manifest.
@@ -160,9 +155,15 @@ impl OpenedExport {
         progress: &impl ExtractProgress,
     ) -> Result<Option<bool>> {
         if self.summary.is_err() {
-            self.check_identity(dir)?;
+            check_export_identity(dir, self.identity)?;
             // Any readable inventory means the damaged selection is stale.
-            match ManifestSnapshot::read_validated(dir, progress) {
+            let read = with_current_manifest(
+                dir,
+                progress,
+                || reopen_export(&self.path, self.identity),
+                |read| validate_manifest(&read?, progress),
+            )?;
+            match read {
                 Ok(_) => {}
                 Err(error) if error.is_cancelled() => return Err(error),
                 Err(InstallError::Io { source })
@@ -178,7 +179,7 @@ impl OpenedExport {
 
     pub(super) fn bind_install_path(&mut self, resolved: &Path) -> Result<()> {
         let dir = Dir::open_ambient_dir(resolved, ambient_authority())?;
-        self.check_identity(&dir)?;
+        check_export_identity(&dir, self.identity)?;
         resolved.clone_into(&mut self.path);
         Ok(())
     }
@@ -229,63 +230,100 @@ pub fn inspect_export_with_progress(
         return Ok(None);
     }
     let identity = directory_identity(&dir)?;
-    let summary = match ManifestSnapshot::read_validated(&dir, progress) {
-        Ok(snapshot) => {
-            let fingerprint = snapshot.manifest.inventory_fingerprint(progress)?;
-            let manifest = snapshot.confirm(&dir)?;
+    let summary = with_current_manifest(
+        &dir,
+        progress,
+        || reopen_export(path, identity),
+        |read| {
+            let manifest = read?;
+            validate_manifest(&manifest, progress)?;
             Ok(ExportSummary {
-                fingerprint,
+                fingerprint: manifest.inventory_fingerprint(progress)?,
                 title_id: manifest.title_id,
                 base_version: manifest.base_version,
                 update_version: manifest.update_version,
                 complete: manifest.complete,
             })
-        }
-        Err(error) if error.is_cancelled() => return Err(error),
-        Err(error) => Err(Arc::new(error)),
-    };
-    check_cancelled(progress)?;
+        },
+    )?;
     Ok(Some(OpenedExport {
         path: path.to_path_buf(),
         identity,
-        summary,
+        summary: summary.map_err(Arc::new),
     }))
 }
 
 pub(super) fn read_manifest(dir: &Dir, progress: &impl ExtractProgress) -> Result<ExportManifest> {
-    ManifestSnapshot::read_validated(dir, progress)?.confirm(dir)
+    with_current_manifest(
+        dir,
+        progress,
+        || Ok(dir.try_clone()?),
+        |read| {
+            let manifest = read?;
+            validate_manifest(&manifest, progress)?;
+            Ok(manifest)
+        },
+    )?
 }
 
-// The open handle pins the file whose bytes were parsed, even if a resume
-// publishes another manifest under the same name during validation.
-struct ManifestSnapshot {
-    manifest: ExportManifest,
-    file: JsonFile,
+fn reopen_export(path: &Path, identity: (u64, u64)) -> Result<Dir> {
+    let current = Dir::open_ambient_dir(path, ambient_authority())?;
+    check_export_identity(&current, identity)?;
+    Ok(current)
 }
 
-impl ManifestSnapshot {
-    fn read(dir: &Dir, progress: &impl ExtractProgress) -> Result<Self> {
-        progress.phase("Reading export manifest");
-        check_cancelled(progress)?;
-        let mut file = JsonFile::open(dir, MANIFEST)?;
-        let manifest = file.read(progress)?;
-        Ok(Self { manifest, file })
+fn check_export_identity(dir: &Dir, identity: (u64, u64)) -> Result<()> {
+    if directory_identity(dir)? != identity {
+        return Err(invalid(
+            "The export folder changed. Use Refresh on the Exported game screen to select the current copy.",
+        ));
     }
+    Ok(())
+}
 
-    fn read_validated(dir: &Dir, progress: &impl ExtractProgress) -> Result<Self> {
-        let snapshot = Self::read(dir, progress)?;
-        validate_manifest(&snapshot.manifest, progress)?;
-        Ok(snapshot)
-    }
-
-    fn confirm(self, dir: &Dir) -> Result<ExportManifest> {
-        if !self.file.still_current(dir, MANIFEST)? {
-            return Err(invalid(
-                "The export manifest changed while it was being checked. Refresh the export and try again.",
-            ));
+// A parse error is an observation about a particular file, just like a valid
+// inventory. Only deliver either result after checking the displayed directory
+// and its current manifest, including time spent validating or fingerprinting.
+fn with_current_manifest<T>(
+    dir: &Dir,
+    progress: &impl ExtractProgress,
+    current_directory: impl FnOnce() -> Result<Dir>,
+    inspect: impl FnOnce(Result<ExportManifest>) -> T,
+) -> Result<T> {
+    progress.phase("Reading export manifest");
+    check_cancelled(progress)?;
+    let changed = || {
+        invalid(
+            "The export manifest changed while it was being checked. Refresh the export and try again.",
+        )
+    };
+    let mut file = match JsonFile::open(dir, MANIFEST) {
+        Ok(file) => file,
+        Err(_) => {
+            // No file handle to pin (e.g. a symlink or permission failure).
+            // Only report damage if the entry is still present and unreadable.
+            let current = current_directory()?;
+            let error = match JsonFile::open(&current, MANIFEST) {
+                Ok(_) => return Err(changed()),
+                Err(crate::inventory::InventoryError::Io { source })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Err(source.into());
+                }
+                Err(error) => error,
+            };
+            check_cancelled(progress)?;
+            return Ok(inspect(Err(error.into())));
         }
-        Ok(self.manifest)
+    };
+    let read = file.read(progress).map_err(InstallError::from);
+    let result = inspect(read);
+    check_cancelled(progress)?;
+    if !file.contents_match(progress)? || !file.still_current(&current_directory()?, MANIFEST)? {
+        return Err(changed());
     }
+    check_cancelled(progress)?;
+    Ok(result)
 }
 
 fn validate_manifest(manifest: &ExportManifest, progress: &impl ExtractProgress) -> Result<()> {
@@ -385,13 +423,24 @@ impl VerificationTarget<'_> {
     ) -> Result<()> {
         // The expected inventory was validated on selection or built during export.
         // Compare the entire persisted manifest before trusting the scan result.
-        let snapshot = ManifestSnapshot::read(dir, progress)?;
-        if snapshot.manifest != *manifest {
-            validate_manifest(&snapshot.manifest, progress)?;
-            return Err(invalid(
-                "export manifest changed before verification completed",
-            ));
-        }
+        with_current_manifest(
+            dir,
+            progress,
+            || self.current_directory(dir),
+            |read| {
+                let persisted = read?;
+                if persisted != *manifest {
+                    validate_manifest(&persisted, progress)?;
+                    return Err(invalid(
+                        "export manifest changed before verification completed",
+                    ));
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    fn current_directory(&self, dir: &Dir) -> Result<Dir> {
         let path = match self {
             Self::Published(path) if !path.symlink_metadata()?.is_dir() => {
                 return Err(invalid(
@@ -406,8 +455,7 @@ impl VerificationTarget<'_> {
                 "export destination changed before verification completed",
             ));
         }
-        snapshot.confirm(&current)?;
-        Ok(())
+        Ok(current)
     }
 }
 

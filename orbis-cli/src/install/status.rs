@@ -45,6 +45,31 @@ pub struct GameTarget {
     export: ExportSelection,
 }
 
+/// An export open in the verifier, retaining the edition required for later game actions.
+#[derive(Clone, Debug)]
+pub struct ExportTarget {
+    export: Arc<OpenedExport>,
+    update: Option<ContentId>,
+}
+
+impl ExportTarget {
+    pub fn opened(&self) -> &OpenedExport {
+        &self.export
+    }
+
+    pub fn verify(&mut self, progress: impl ExtractProgress) -> Result<super::DirectoryReport> {
+        Arc::make_mut(&mut self.export).verify(progress)
+    }
+
+    pub fn into_game(self) -> GameTarget {
+        GameTarget {
+            path: self.export.path().to_owned(),
+            update: self.update,
+            export: ExportSelection::Opened(self.export),
+        }
+    }
+}
+
 /// A preview records whether the game had a manifest. One-shot operations can use an uninspected path.
 #[derive(Clone, Debug)]
 enum ExportSelection {
@@ -104,19 +129,27 @@ impl GameTarget {
         self.export.opened().map(Arc::as_ref)
     }
 
-    /// A directly opened path has no selected export or update identity to retain.
-    pub fn is_path_only(&self) -> bool {
-        self.update.is_none() && matches!(self.export, ExportSelection::Uninspected)
+    pub fn export_target(&self) -> Option<ExportTarget> {
+        self.export.opened().map(|export| ExportTarget {
+            export: Arc::clone(export),
+            update: self.update,
+        })
     }
 
     /// Inspect a newly picked folder while preserving any earlier export selection.
-    pub fn bind_export(mut self, progress: &impl ExtractProgress) -> Result<Self> {
-        if self.opened_export().is_none() {
-            self.export = match super::inspect_export_with_progress(&self.path, progress)? {
-                Some(export) => ExportSelection::Opened(Arc::new(export)),
-                None => ExportSelection::NoManifest,
-            };
+    pub fn bind_export(self, progress: &impl ExtractProgress) -> Result<Self> {
+        if self.opened_export().is_some() {
+            return Ok(self);
         }
+        self.rediscover_export(progress)
+    }
+
+    /// Select the current copy on an explicit open or refresh, retaining the required update ID.
+    pub fn rediscover_export(mut self, progress: &impl ExtractProgress) -> Result<Self> {
+        self.export = match super::inspect_export_with_progress(&self.path, progress)? {
+            Some(export) => ExportSelection::Opened(Arc::new(export)),
+            None => ExportSelection::NoManifest,
+        };
         Ok(self)
     }
 
