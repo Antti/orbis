@@ -684,19 +684,7 @@ fn previews_and_installs_updates_without_changing_the_base() {
 }
 
 #[test]
-fn an_export_manifest_appearing_after_update_preview_blocks_activation() {
-    struct AddManifest {
-        saved: PathBuf,
-        destination: PathBuf,
-    }
-    impl ExtractProgress for AddManifest {
-        fn phase(&self, name: &str) {
-            if name == "Activating update" {
-                fs::copy(&self.saved, &self.destination).unwrap();
-            }
-        }
-    }
-
+fn an_export_manifest_appearing_after_update_preview_blocks_state_creation() {
     let dir = tempfile::tempdir().unwrap();
     let source = common::base_game(&dir.path().join("source"));
     let base = dir.path().join("game");
@@ -719,25 +707,6 @@ fn an_export_manifest_appearing_after_update_preview_blocks_activation() {
         error.details
     );
     assert!(!dir.path().join(".game.orbis-install").exists());
-
-    fs::remove_file(&manifest).unwrap();
-    let preview = update_preview(&path, &base, install::InstallMode::Separate);
-    let error = run(
-        Operation::InstallUpdate(preview),
-        &AddManifest {
-            saved,
-            destination: manifest,
-        },
-    )
-    .unwrap_err();
-    assert!(
-        error.details.contains("export manifest"),
-        "{}",
-        error.details
-    );
-    assert!(!dir.path().join("game-UPDATE").exists());
-    assert!(!dir.path().join(".game.orbis-install/staging").exists());
-    assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"BASE");
 }
 
 #[cfg(unix)]
@@ -777,61 +746,6 @@ fn reexport_after_update_uses_the_installed_game_when_its_symlink_moves() {
 }
 
 #[test]
-fn merge_rechecks_the_game_when_a_manifest_appears_while_hashing_originals() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-
-    struct SyncManifest {
-        saved: PathBuf,
-        destination: PathBuf,
-        staged_bytes: u64,
-        checking: AtomicBool,
-        hashed: AtomicU64,
-    }
-    impl ExtractProgress for SyncManifest {
-        fn phase(&self, name: &str) {
-            self.checking.store(
-                name == "Checking update and original files",
-                Ordering::Relaxed,
-            );
-        }
-        fn bytes_processed(&self, bytes: u64) {
-            // The merge hashes the staged update, scans the base's names, then hashes originals.
-            if self.checking.load(Ordering::Relaxed)
-                && self.hashed.fetch_add(bytes, Ordering::Relaxed) == self.staged_bytes
-            {
-                fs::copy(&self.saved, &self.destination).unwrap();
-            }
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let base = common::base_game(dir.path());
-    let copy = dir.path().join("copy");
-    install::export_merged(&base, &copy, SilentProgress).unwrap();
-    let sfo = base.join("sce_sys/param.sfo");
-    let original = fs::read(&sfo).unwrap();
-    let preview = update_preview(&package(dir.path()), &base, install::InstallMode::Merge);
-    let sync = SyncManifest {
-        saved: copy.join(".orbis-export.json"),
-        destination: base.join(".orbis-export.json"),
-        staged_bytes: preview.plan.extracted_bytes,
-        checking: AtomicBool::new(false),
-        hashed: AtomicU64::new(0),
-    };
-    let error = run(Operation::InstallUpdate(preview), &sync).unwrap_err();
-    assert!(error.details.contains("export manifest"), "{error:?}");
-    assert!(sync.destination.is_file());
-    assert_eq!(fs::read(sfo).unwrap(), original);
-    assert!(!base.join("new.txt").exists());
-    assert!(install::merge_status(&base).unwrap().is_none());
-    assert!(
-        !dir.path()
-            .join(".CUSA00000.orbis-install/merge-preparing")
-            .exists()
-    );
-}
-
-#[test]
 fn refuses_a_changed_update_after_preview() {
     for mode in [install::InstallMode::Separate, install::InstallMode::Merge] {
         let dir = tempfile::tempdir().unwrap();
@@ -856,9 +770,13 @@ fn confirmed_install_scans_once_while_holding_the_write_lock() {
         phase: &'static str,
         base: PathBuf,
         scans: AtomicUsize,
+        manifest_reads: AtomicUsize,
     }
     impl ExtractProgress for ObserveScan {
         fn phase(&self, name: &str) {
+            if name == "Reading export manifest" {
+                self.manifest_reads.fetch_add(1, Ordering::Relaxed);
+            }
             if name == self.phase {
                 // A status reader can share a preview lock, but cannot read during installation.
                 let error = install::merge_status(&self.base).unwrap_err();
@@ -872,16 +790,26 @@ fn confirmed_install_scans_once_while_holding_the_write_lock() {
         }
     }
 
-    for (mode, phase) in [
-        (install::InstallMode::Separate, "Checking installed update"),
-        (install::InstallMode::Merge, "Checking game paths"),
+    // The selected export is read at preflight and journal publication. The plain base has no manifest.
+    for (mode, phase, expected_manifest_reads) in [
+        (
+            install::InstallMode::Separate,
+            "Checking installed update",
+            2,
+        ),
+        (install::InstallMode::Merge, "Checking game paths", 0),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let base = common::base_game(dir.path());
-        if mode == install::InstallMode::Separate {
+        let source = common::base_game(dir.path());
+        let base = if mode == install::InstallMode::Separate {
+            let base = dir.path().join("export");
+            install::export_merged(&source, &base, SilentProgress).unwrap();
             let previous = orbis_pkg::Pkg::new(common::update("01.01", "old.txt", b"OLD")).unwrap();
             install::install(&previous, &base, SilentProgress).unwrap();
-        }
+            base
+        } else {
+            source
+        };
         let path = dir.path().join("next.pkg");
         fs::write(&path, common::update("01.02", "new.txt", b"NEW")).unwrap();
         let mut preview = update_preview(&path, &base, mode);
@@ -890,9 +818,14 @@ fn confirmed_install_scans_once_while_holding_the_write_lock() {
             phase,
             base: base.clone(),
             scans: AtomicUsize::new(0),
+            manifest_reads: AtomicUsize::new(0),
         };
         run(Operation::InstallUpdate(preview), &progress).unwrap();
         assert_eq!(progress.scans.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            progress.manifest_reads.load(Ordering::Relaxed),
+            expected_manifest_reads
+        );
     }
 }
 

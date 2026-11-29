@@ -317,10 +317,10 @@ pub(super) fn install_planned<R: AsRef<[u8]> + Sync>(
         drop(incoming);
         drop(originals);
         drop(stage);
-        target.check_complete_export(&layout, &progress)?;
-        cancelled(&progress)?;
-        exclusive_move(root, PREPARING.as_ref(), root, ACTIVE.as_ref())?;
-        sync_dir(root)?;
+        layout.begin_install(target, &progress, || {
+            exclusive_move(root, PREPARING.as_ref(), root, ACTIVE.as_ref())?;
+            sync_dir(root)
+        })?;
         checkpoint("journal");
         let (dir, manifest) = load(&layout)?;
         apply(&layout, &dir, &manifest, &progress)?;

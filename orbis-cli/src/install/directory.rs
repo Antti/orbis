@@ -2,7 +2,7 @@
 use super::{InstallError, Result, invalid, storage};
 use crate::fs_output::directory_identity;
 pub use crate::inventory::{DirectoryIssue, DirectoryIssueKind};
-use crate::inventory::{FileRecord, JsonFile, check_cancelled};
+use crate::inventory::{FileRecord, JsonFile, TreeVerification, check_cancelled};
 use crate::{ExtractProgress, SilentProgress};
 use cap_std::{ambient_authority, fs::Dir};
 use serde::{Deserialize, Serialize};
@@ -95,11 +95,23 @@ impl ExportSummary {
 
     fn check(&self, manifest: &ExportManifest, progress: &impl ExtractProgress) -> Result<()> {
         if manifest.inventory_fingerprint(progress)? != self.fingerprint {
+            // Preserve the repair diagnostic when the replacement itself is invalid.
+            validate_manifest(manifest, progress).map_err(unreadable_manifest)?;
             return Err(invalid(
                 "The export inventory changed. Use Refresh on the Exported game screen to select the current copy.",
             ));
         }
         Ok(())
+    }
+}
+
+fn unreadable_manifest(source: InstallError) -> InstallError {
+    if source.is_cancelled() {
+        source
+    } else {
+        InstallError::UnreadableExportManifest {
+            source: Arc::new(source),
+        }
     }
 }
 
@@ -133,15 +145,8 @@ impl OpenedExport {
                 .map_err(|source| InstallError::UnreadableExportManifest {
                     source: Arc::clone(source),
                 })?;
-        let snapshot = ManifestSnapshot::read(dir, progress).map_err(|source| {
-            if source.is_cancelled() {
-                source
-            } else {
-                InstallError::UnreadableExportManifest {
-                    source: Arc::new(source),
-                }
-            }
-        })?;
+        let snapshot = ManifestSnapshot::read(dir, progress).map_err(unreadable_manifest)?;
+        // The fingerprint binds every validated inventory field except completion.
         summary.check(&snapshot.manifest, progress)?;
         let current = Dir::open_ambient_dir(&self.path, ambient_authority())?;
         self.check_identity(&current)?;
@@ -157,7 +162,7 @@ impl OpenedExport {
         if self.summary.is_err() {
             self.check_identity(dir)?;
             // Any readable inventory means the damaged selection is stale.
-            match ManifestSnapshot::read(dir, progress) {
+            match ManifestSnapshot::read_validated(dir, progress) {
                 Ok(_) => {}
                 Err(error) if error.is_cancelled() => return Err(error),
                 Err(InstallError::Io { source })
@@ -171,13 +176,9 @@ impl OpenedExport {
         Ok(Some(self.selected_manifest(dir, progress)?.complete))
     }
 
-    pub(super) fn bind_install_path(
-        &mut self,
-        resolved: &Path,
-        progress: &impl ExtractProgress,
-    ) -> Result<()> {
+    pub(super) fn bind_install_path(&mut self, resolved: &Path) -> Result<()> {
         let dir = Dir::open_ambient_dir(resolved, ambient_authority())?;
-        self.installation_completion(&dir, progress)?;
+        self.check_identity(&dir)?;
         resolved.clone_into(&mut self.path);
         Ok(())
     }
@@ -228,7 +229,7 @@ pub fn inspect_export_with_progress(
         return Ok(None);
     }
     let identity = directory_identity(&dir)?;
-    let summary = match ManifestSnapshot::read(&dir, progress) {
+    let summary = match ManifestSnapshot::read_validated(&dir, progress) {
         Ok(snapshot) => {
             let fingerprint = snapshot.manifest.inventory_fingerprint(progress)?;
             let manifest = snapshot.confirm(&dir)?;
@@ -252,7 +253,7 @@ pub fn inspect_export_with_progress(
 }
 
 pub(super) fn read_manifest(dir: &Dir, progress: &impl ExtractProgress) -> Result<ExportManifest> {
-    ManifestSnapshot::read(dir, progress)?.confirm(dir)
+    ManifestSnapshot::read_validated(dir, progress)?.confirm(dir)
 }
 
 // The open handle pins the file whose bytes were parsed, even if a resume
@@ -268,8 +269,13 @@ impl ManifestSnapshot {
         check_cancelled(progress)?;
         let mut file = JsonFile::open(dir, MANIFEST)?;
         let manifest = file.read(progress)?;
-        validate_manifest(&manifest, progress)?;
         Ok(Self { manifest, file })
+    }
+
+    fn read_validated(dir: &Dir, progress: &impl ExtractProgress) -> Result<Self> {
+        let snapshot = Self::read(dir, progress)?;
+        validate_manifest(&snapshot.manifest, progress)?;
+        Ok(snapshot)
     }
 
     fn confirm(self, dir: &Dir) -> Result<ExportManifest> {
@@ -357,10 +363,18 @@ impl VerificationTarget<'_> {
         if matches!(self, Self::Published(_)) {
             self.check_destination(dir, manifest, progress)?;
         }
-        let report = verify_open_directory(dir, manifest, progress)?;
+        let files = verify_files(dir, manifest, progress)?;
         self.check_destination(dir, manifest, progress)?;
         check_cancelled(progress)?;
-        Ok(report)
+        Ok(DirectoryReport {
+            schema_version: 1,
+            title_id: manifest.title_id.clone(),
+            base_version: manifest.base_version.clone(),
+            update_version: manifest.update_version.clone(),
+            complete: manifest.complete,
+            checked_files: files.checked_files,
+            issues: files.issues,
+        })
     }
 
     fn check_destination(
@@ -369,8 +383,11 @@ impl VerificationTarget<'_> {
         manifest: &ExportManifest,
         progress: &impl ExtractProgress,
     ) -> Result<()> {
+        // The expected inventory was validated on selection or built during export.
+        // Compare the entire persisted manifest before trusting the scan result.
         let snapshot = ManifestSnapshot::read(dir, progress)?;
         if snapshot.manifest != *manifest {
+            validate_manifest(&snapshot.manifest, progress)?;
             return Err(invalid(
                 "export manifest changed before verification completed",
             ));
@@ -394,26 +411,17 @@ impl VerificationTarget<'_> {
     }
 }
 
-pub(super) fn verify_open_directory(
+pub(super) fn verify_files(
     dir: &Dir,
     manifest: &ExportManifest,
     progress: &impl ExtractProgress,
-) -> Result<DirectoryReport> {
+) -> Result<TreeVerification> {
     progress.phase("Verifying exported files");
-    let verification = crate::inventory::verify_tree(
+    Ok(crate::inventory::verify_tree(
         dir,
         &manifest.files,
         &manifest.directories,
         progress,
         |current, name, path| Ok(path == MANIFEST || crate::inventory::apple_double(current, name)?),
-    )?;
-    Ok(DirectoryReport {
-        schema_version: 1,
-        title_id: manifest.title_id.clone(),
-        base_version: manifest.base_version.clone(),
-        update_version: manifest.update_version.clone(),
-        complete: manifest.complete,
-        checked_files: verification.checked_files,
-        issues: verification.issues,
-    })
+    )?)
 }

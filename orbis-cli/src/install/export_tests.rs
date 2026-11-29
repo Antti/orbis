@@ -246,6 +246,47 @@ fn directory_replaced_during_final_read_cannot_receive_a_verification_report() {
 }
 
 #[test]
+fn verifier_checks_manifest_contents_after_scanning_even_when_file_metadata_matches() {
+    use install::directory::{MANIFEST, VerificationTarget, read_manifest};
+
+    struct RewriteOnScan<'a>(&'a Path);
+    impl ExtractProgress for RewriteOnScan<'_> {
+        fn phase(&self, name: &str) {
+            if name == "Verifying exported files" {
+                let file = fs::OpenOptions::new().write(true).open(self.0).unwrap();
+                let modified = file.metadata().unwrap().modified().unwrap();
+                let original = fs::read_to_string(self.0).unwrap();
+                let changed = original.replace("01.00", "01.01");
+                assert_ne!(original, changed);
+                fs::write(self.0, changed).unwrap();
+                file.set_modified(modified).unwrap();
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base_game(temp.path()), &output, SilentProgress).unwrap();
+    let dir = Dir::open_ambient_dir(&output, ambient_authority()).unwrap();
+    let expected = read_manifest(&dir, &SilentProgress).unwrap();
+    let path = output.join(MANIFEST);
+    let original = fs::read(&path).unwrap();
+    for target in [
+        VerificationTarget::Selected(&output),
+        VerificationTarget::Published(&output),
+    ] {
+        fs::write(&path, &original).unwrap();
+        let error = target
+            .verify(&dir, &expected, &RewriteOnScan(&path))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("export manifest changed"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn manifest_edited_during_final_read_cannot_receive_a_verification_report() {
     let temp = tempfile::tempdir().unwrap();
     let base = base_game(temp.path());

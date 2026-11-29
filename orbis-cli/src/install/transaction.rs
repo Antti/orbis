@@ -17,15 +17,21 @@ struct Journal {
 }
 
 impl Layout {
-    fn journal(
+    /// Recheck the selected game under the write lock before either journal
+    /// authorizes changes to the game or its active update.
+    pub(super) fn begin_install(
         &self,
-        operation: Operation,
-        before: &State,
+        target: &GameTarget,
         progress: &impl ExtractProgress,
+        publish_journal: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        // Cancellation ends here for both install and rollback. Once journaled,
-        // the renames must finish or be recovered as a single transaction.
+        progress.phase("Activating update");
+        target.check_complete_export(self, progress)?;
         crate::inventory::check_cancelled(progress)?;
+        publish_journal()
+    }
+
+    fn journal(&self, operation: Operation, before: &State) -> Result<()> {
         write_json(
             self.manager()?,
             "journal.json",
@@ -69,8 +75,9 @@ impl Layout {
     pub fn activate<P: ExtractProgress>(&self, target: &GameTarget, progress: &P) -> Result<()> {
         let root = self.manager()?;
         let before = self.state()?;
-        target.check_complete_export(self, progress)?;
-        self.journal(Operation::Install, &before, progress)?;
+        self.begin_install(target, progress, || {
+            self.journal(Operation::Install, &before)
+        })?;
         if exists(root, "previous")? {
             require_directory(root, "previous")?;
             root.rename("previous", root, "retired")?;
@@ -101,7 +108,8 @@ impl Layout {
     pub fn rollback_transaction<P: ExtractProgress>(&self, progress: &P) -> Result<()> {
         let root = self.manager()?;
         let before = self.state()?;
-        self.journal(Operation::Rollback, &before, progress)?;
+        crate::inventory::check_cancelled(progress)?;
+        self.journal(Operation::Rollback, &before)?;
         self.parent.rename(&self.active, root, "retired")?;
         self.sync_renames()?;
         checkpoint("retired")?;

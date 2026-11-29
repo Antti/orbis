@@ -13,7 +13,7 @@ use std::{
 mod directory;
 mod json;
 pub use directory::{DirectoryIssue, DirectoryIssueKind};
-pub(crate) use directory::{apple_double, verify_tree};
+pub(crate) use directory::{TreeVerification, apple_double, verify_tree};
 #[cfg(test)]
 pub(crate) use json::MAX_JSON;
 pub(crate) use json::{JsonFile, read_json, sync_dir, write_json};

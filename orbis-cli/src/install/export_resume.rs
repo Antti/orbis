@@ -113,7 +113,7 @@ pub(super) fn inspect_remaining(
                 "resume sources or manifest changed; choose a new output directory",
             ));
         }
-        let verification = directory::verify_open_directory(&dir, manifest, progress)?;
+        let verification = directory::verify_files(&dir, manifest, progress)?;
         if let Some(issue) = verification
             .issues
             .iter()

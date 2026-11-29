@@ -23,6 +23,83 @@ fn manager(base: &Path) -> PathBuf {
 }
 
 #[test]
+fn activation_rechecks_the_target_and_cancellation_before_journaling() {
+    struct Cancelled;
+    impl ExtractProgress for Cancelled {
+        fn is_cancelled(&self) -> bool {
+            true
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let target = GameTarget::open(base.clone())
+        .bind_export(&SilentProgress)
+        .unwrap();
+    let layout = Layout::open_for_write(&base).unwrap();
+    let journal = manager(&base).join("journal.json");
+    fs::create_dir(layout.stage_path()).unwrap();
+    fs::write(layout.stage_path().join("new.txt"), b"STAGED").unwrap();
+
+    let error = layout.activate(&target, &Cancelled).unwrap_err();
+    assert!(error.is_cancelled());
+    assert!(!journal.exists());
+    assert!(!active(&base).exists());
+
+    let manifest = base.join(directory::MANIFEST);
+    fs::write(&manifest, b"{}").unwrap();
+    let error = layout.activate(&target, &SilentProgress).unwrap_err();
+    assert!(
+        error.to_string().contains("export manifest appeared"),
+        "{error}"
+    );
+    assert!(!journal.exists());
+    assert!(!active(&base).exists());
+
+    fs::remove_file(manifest).unwrap();
+    layout.activate(&target, &SilentProgress).unwrap();
+    assert_eq!(fs::read(active(&base).join("new.txt")).unwrap(), b"STAGED");
+}
+
+#[test]
+fn both_install_modes_discard_staging_when_a_manifest_appears_before_publication() {
+    struct AddManifest(PathBuf);
+    impl ExtractProgress for AddManifest {
+        fn phase(&self, name: &str) {
+            if name == "Activating update" {
+                fs::write(&self.0, b"{}").unwrap();
+            }
+        }
+    }
+
+    for mode in [InstallMode::Separate, InstallMode::Merge] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = base_game(temp.path());
+        let target = GameTarget::open(base.clone())
+            .bind_export(&SilentProgress)
+            .unwrap();
+        let pkg = package("01.12", "new.txt");
+        let plan = plan_with_mode(&pkg, &base, mode, SilentProgress).unwrap();
+        let sfo = base.join("sce_sys/param.sfo");
+        let original = fs::read(&sfo).unwrap();
+
+        let error = target
+            .apply_update(&pkg, &plan, AddManifest(base.join(directory::MANIFEST)))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("export manifest appeared"),
+            "{mode:?}: {error}"
+        );
+        assert_eq!(fs::read(sfo).unwrap(), original);
+        assert!(!base.join("new.txt").exists());
+        assert!(!active(&base).exists());
+        for name in ["journal.json", "staging", "merge", "merge-preparing"] {
+            assert!(!manager(&base).join(name).exists(), "{mode:?} left {name}");
+        }
+    }
+}
+
+#[test]
 fn confirming_a_preview_rejects_a_different_target_before_creating_state() {
     for mode in [InstallMode::Separate, InstallMode::Merge] {
         let tmp = tempfile::tempdir().unwrap();

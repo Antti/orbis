@@ -321,7 +321,6 @@ fn run_install<R: AsRef<[u8]> + Sync>(
         ));
     }
     plan.check_space()?;
-    target.check_complete_export(&layout, &progress)?;
     match mode {
         InstallMode::Separate => install_separate(pkg, layout, plan, target, progress),
         InstallMode::Merge => merge::install_planned(pkg, layout, plan, target, progress),
@@ -510,7 +509,6 @@ fn install_separate<R: AsRef<[u8]> + Sync>(
         storage::write_json(&stage, storage::MANIFEST, &manifest)?;
         storage::sync_dir(&stage)?;
         drop(stage);
-        progress.phase("Activating update");
         location.activate(target, &progress)
     })();
     if let Err(error) = result {

@@ -126,10 +126,11 @@ impl GameTarget {
 
     /// Resolve the destination once while retaining the export selected in the desktop app.
     pub fn with_update(mut self, id: ContentId, progress: &impl ExtractProgress) -> Result<Self> {
+        crate::inventory::check_cancelled(progress)?;
         self.path = self.path.canonicalize()?;
         self.update = Some(id);
         if let ExportSelection::Opened(export) = &mut self.export {
-            Arc::make_mut(export).bind_install_path(&self.path, progress)?;
+            Arc::make_mut(export).bind_install_path(&self.path)?;
         }
         Ok(self)
     }
