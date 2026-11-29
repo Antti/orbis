@@ -13,7 +13,7 @@ mod directory;
 mod export;
 mod merge;
 pub use directory::{
-    DirectoryIssue, DirectoryIssueKind, DirectoryReport, ExportInfo, inspect_export,
+    DirectoryIssue, DirectoryIssueKind, DirectoryReport, OpenedExport, inspect_export,
     verify_directory,
 };
 pub use merge::{MergeStatus, merge_status};

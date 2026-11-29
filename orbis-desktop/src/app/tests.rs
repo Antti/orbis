@@ -378,11 +378,11 @@ fn dropped_export_shows_its_installed_version_and_checks_the_moved_copy_on_deman
         },
     );
     finish(&mut app);
-    let Some(FolderView::Export { info, path }) = &app.folder else {
+    let Some(FolderView::Export(info)) = &app.folder else {
         panic!("expected an export")
     };
-    assert_eq!(path, &moved);
-    assert_eq!(info.version, "01.12");
+    assert_eq!(info.path(), moved);
+    assert_eq!(info.version(), "01.12");
     assert!(info.complete && app.notice.is_none());
     let view = frame(&mut app, Default::default());
     assert!(
@@ -453,7 +453,7 @@ fn invalid_and_unfinished_export_manifests_are_distinguished_from_game_installat
     fs::write(&manifest, serde_json::to_vec(&partial).unwrap()).unwrap();
     click(&mut app, "Refresh");
     finish(&mut app);
-    assert!(matches!(&app.folder, Some(FolderView::Export { info, .. }) if !info.complete));
+    assert!(matches!(&app.folder, Some(FolderView::Export(info)) if !info.complete));
     click(&mut app, "Verify files");
     finish(&mut app);
     let notice = app.notice.as_ref().unwrap();
@@ -464,8 +464,98 @@ fn invalid_and_unfinished_export_manifests_are_distinguished_from_game_installat
     fs::write(&manifest, original).unwrap();
     click(&mut app, "Verify files");
     finish(&mut app);
-    assert!(matches!(&app.folder, Some(FolderView::Export { info, .. }) if info.complete));
+    assert!(matches!(&app.folder, Some(FolderView::Export(info)) if info.complete));
     assert!(!app.notice.as_ref().unwrap().needs_attention());
+}
+
+#[test]
+fn reopening_a_base_only_export_keeps_its_separate_update_and_rollback_accessible() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let output = temp.path().join("export");
+    install::export_merged(&base, &output, SilentProgress).unwrap();
+    let pkg = temp.path().join("update.pkg");
+    fs::write(&pkg, crate::common::update("01.12", "base.txt", b"PATCH")).unwrap();
+
+    let mut app = OrbisApp::default();
+    app.open(pkg);
+    finish(&mut app);
+    app.base = UpdateBase::Pick(Some(output.clone()));
+    click(&mut app, "Check update");
+    finish(&mut app);
+    click(&mut app, "Install update");
+    finish(&mut app);
+    assert_eq!(app.notice.as_ref().unwrap().title, "Update installed");
+
+    app.open_game(output.clone());
+    finish(&mut app);
+    click(&mut app, "Installation status…");
+    finish(&mut app);
+    assert_eq!(
+        opened_game(&app)
+            .status
+            .as_ref()
+            .unwrap()
+            .active_version
+            .as_deref(),
+        Some("01.12")
+    );
+    click(&mut app, "Restore base 01.00…");
+    click(&mut app, "Confirm restore");
+    finish(&mut app);
+    assert_eq!(app.notice.as_ref().unwrap().title, "Rollback complete");
+    click(&mut app, "Done");
+    finish(&mut app);
+    assert!(
+        opened_game(&app)
+            .status
+            .as_ref()
+            .unwrap()
+            .active_version
+            .is_none()
+    );
+    assert!(!output.with_file_name("export-UPDATE").exists());
+    click(&mut app, "Back");
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert_eq!(
+        app.notice.as_ref().unwrap().title,
+        "Export complete and verified"
+    );
+}
+
+#[test]
+fn replacing_an_opened_export_requires_refresh_before_checking_the_new_directory() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let selected = temp.path().join("export");
+    let replacement = temp.path().join("other-copy");
+    for folder in [&selected, &replacement] {
+        install::export_merged(&base, folder, SilentProgress).unwrap();
+    }
+    let mut app = OrbisApp::default();
+    app.open(selected.clone());
+    finish(&mut app);
+    fs::rename(&selected, temp.path().join("original")).unwrap();
+    fs::rename(replacement, selected).unwrap();
+    for action in ["Verify files", "Installation status…"] {
+        click(&mut app, action);
+        finish(&mut app);
+        let notice = app.notice.as_ref().unwrap();
+        assert!(notice.needs_attention());
+        assert!(notice.details.contains("Refresh"), "{}", notice.details);
+        click(&mut app, "Done");
+    }
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert_eq!(
+        app.notice.as_ref().unwrap().title,
+        "Export complete and verified"
+    );
 }
 
 #[test]

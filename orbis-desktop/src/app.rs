@@ -11,7 +11,7 @@ mod tools;
 mod update;
 mod view;
 use game::FolderView;
-use orbis_cli::install::{DirectoryReport, ExportInfo, GameTarget, InstallMode};
+use orbis_cli::install::{DirectoryReport, GameTarget, InstallMode, OpenedExport};
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
@@ -197,7 +197,7 @@ impl OrbisApp {
         self.update_target = UpdateTargetState::Unchecked;
         let kind = match refresh {
             Some(target) => {
-                self.folder = Some(FolderView::game(target.clone(), None, None));
+                self.set_game(target.clone(), None, None);
                 NoticeKind::RefreshGame(target)
             }
             None => NoticeKind::Success,
@@ -288,7 +288,7 @@ impl OrbisApp {
                 rollback,
             }) => {
                 self.update_target = UpdateTargetState::Unchecked;
-                self.folder = Some(FolderView::game(target, Some(status), rollback));
+                self.set_game(target, Some(status), rollback);
             }
             Ok(Outcome::GameChanged {
                 target,
@@ -319,8 +319,8 @@ impl OrbisApp {
                 let refresh = (from_game || plan.mode == InstallMode::Merge).then_some(target);
                 self.finish_game_action(title, message, plan.destination, refresh);
             }
-            Ok(Outcome::ExportOpened { path, info }) => {
-                self.folder = Some(FolderView::Export { path, info });
+            Ok(Outcome::ExportOpened(info)) => {
+                self.folder = Some(FolderView::Export(info));
             }
             Ok(Outcome::ExportVerified { export, report }) => {
                 self.show_export_check(export, report);
@@ -386,23 +386,15 @@ impl OrbisApp {
                 self.update_target.discard_preview();
                 (
                     format!(
-                        "{} · Version {version}\n{checked} Exported {}.",
+                        "{} · Version {version}\n{checked} Total export size is {}.",
                         report.title_id,
                         human_size(export.bytes)
                     ),
                     Some(OutputFolder::Directory(export.destination)),
                 )
             }
-            operations::CheckedExport::Opened(path) => {
-                // A resumed export can have a newer manifest than the one opened in the folder view.
-                self.folder = Some(FolderView::Export {
-                    path,
-                    info: ExportInfo {
-                        title_id: report.title_id.clone(),
-                        version: version.clone(),
-                        complete: report.complete,
-                    },
-                });
+            operations::CheckedExport::Opened(info) => {
+                self.folder = Some(FolderView::Export(info));
                 (checked, None)
             }
         };

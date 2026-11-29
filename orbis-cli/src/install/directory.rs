@@ -1,12 +1,15 @@
 //! Portable export inventories. These hashes detect changes, not authenticity.
-use super::{Result, invalid, storage};
+use super::{GameTarget, InstallationStatus, Result, SeparateRollback, invalid, storage};
 use crate::ExtractProgress;
 use crate::fs_output::directory_identity;
 use crate::inventory::FileRecord;
 pub use crate::inventory::{DirectoryIssue, DirectoryIssueKind};
 use cap_std::{ambient_authority, fs::Dir};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub(super) const MANIFEST: &str = ".orbis-export.json";
 
@@ -34,25 +37,92 @@ pub struct DirectoryReport {
     pub issues: Vec<DirectoryIssue>,
 }
 
-/// Metadata shown when opening an export, before reading any game files.
-#[derive(Debug)]
-pub struct ExportInfo {
+/// The export selected for a later read-only check. No open handle keeps the drive busy.
+#[derive(Debug, Clone)]
+pub struct OpenedExport {
+    path: PathBuf,
+    identity: (u64, u64),
+    content_id: String,
     pub title_id: String,
-    pub version: String,
+    base_version: String,
+    update_version: Option<String>,
     pub complete: bool,
+}
+
+impl OpenedExport {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn version(&self) -> &str {
+        self.update_version.as_deref().unwrap_or(&self.base_version)
+    }
+
+    pub fn is_base_only(&self) -> bool {
+        self.update_version.is_none()
+    }
+
+    fn open_selected(&self, path: &Path) -> Result<Dir> {
+        let dir = Dir::open_ambient_dir(path, ambient_authority())?;
+        if directory_identity(&dir)? != self.identity {
+            return Err(invalid(
+                "The export folder changed. Refresh the folder before continuing.",
+            ));
+        }
+        Ok(dir)
+    }
+
+    fn selected_manifest(&self, dir: &Dir) -> Result<ExportManifest> {
+        let manifest = read_manifest(dir)?;
+        if manifest.content_id != self.content_id
+            || manifest.title_id != self.title_id
+            || manifest.base_version != self.base_version
+            || manifest.update_version != self.update_version
+        {
+            return Err(invalid(
+                "The selected export changed. Refresh the folder before continuing.",
+            ));
+        }
+        Ok(manifest)
+    }
+
+    /// Inspect installation state adjacent to the selected export, including a separate update.
+    pub fn installation_status(
+        &self,
+        progress: &impl ExtractProgress,
+    ) -> Result<(GameTarget, InstallationStatus, Option<SeparateRollback>)> {
+        let target = GameTarget::open(self.path.canonicalize()?);
+        let dir = self.open_selected(&target.path)?;
+        let manifest = self.selected_manifest(&dir)?;
+        let (status, rollback) = target.status_with_rollback(progress)?;
+        check_destination(&self.path, &dir, &manifest)?;
+        Ok((target, status, rollback))
+    }
+
+    pub fn verify(&mut self, progress: impl ExtractProgress) -> Result<DirectoryReport> {
+        let dir = self.open_selected(&self.path)?;
+        let manifest = self.selected_manifest(&dir)?;
+        let report = verify_at_path(&self.path, &dir, &manifest, &progress)?;
+        self.complete = report.complete;
+        Ok(report)
+    }
 }
 
 /// Returns None for a folder without an export manifest. A present but unreadable
 /// manifest is an error so that a damaged export is still distinguished from a base game.
-pub fn inspect_export(path: &Path) -> Result<Option<ExportInfo>> {
+pub fn inspect_export(path: &Path) -> Result<Option<OpenedExport>> {
     let dir = Dir::open_ambient_dir(path, ambient_authority())?;
     if !storage::exists(&dir, MANIFEST)? {
         return Ok(None);
     }
     let manifest = read_manifest(&dir)?;
-    Ok(Some(ExportInfo {
+    Ok(Some(OpenedExport {
+        path: path.to_path_buf(),
+        identity: directory_identity(&dir)?,
+        content_id: manifest.content_id,
         title_id: manifest.title_id,
-        version: manifest.update_version.unwrap_or(manifest.base_version),
+        base_version: manifest.base_version,
+        update_version: manifest.update_version,
         complete: manifest.complete,
     }))
 }
@@ -116,8 +186,17 @@ pub(super) fn read_manifest(dir: &Dir) -> Result<ExportManifest> {
 pub fn verify_directory(path: &Path, progress: impl ExtractProgress) -> Result<DirectoryReport> {
     let dir = Dir::open_ambient_dir(path, ambient_authority())?;
     let manifest = read_manifest(&dir)?;
-    let report = verify_open_directory(&dir, &manifest, &progress)?;
-    check_destination(path, &dir, &manifest)?;
+    verify_at_path(path, &dir, &manifest, &progress)
+}
+
+fn verify_at_path(
+    path: &Path,
+    dir: &Dir,
+    manifest: &ExportManifest,
+    progress: &impl ExtractProgress,
+) -> Result<DirectoryReport> {
+    let report = verify_open_directory(dir, manifest, progress)?;
+    check_destination(path, dir, manifest)?;
     Ok(report)
 }
 

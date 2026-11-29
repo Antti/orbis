@@ -397,6 +397,21 @@ mod tests {
         );
         assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"BASE");
         click(&mut app, "Done");
+        click(&mut app, "Check export");
+        finish(&mut app);
+        let preview = app.export.as_ref().unwrap().preview.as_ref().unwrap();
+        assert_eq!(preview.resume_plan().unwrap().remaining_bytes, 0);
+        let total = human_size(preview.plan().bytes);
+        click(&mut app, "Export and verify");
+        finish(&mut app);
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .message
+                .contains(&format!("Total export size is {total}."))
+        );
+        click(&mut app, "Done");
         click(&mut app, "Back");
         assert!(app.export.is_none());
         assert_eq!(opened_game(&app).target.path, base);

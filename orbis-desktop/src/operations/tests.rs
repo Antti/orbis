@@ -343,7 +343,7 @@ fn cancellation_during_export_verification_preserves_the_copy_and_reports_cancel
     assert!(error.details.contains("Export created"));
     assert!(output.join("base.txt").is_file());
     let error = run(
-        Operation::VerifyExport(output.clone()),
+        Operation::VerifyExport(install::inspect_export(&output).unwrap().unwrap()),
         &CancelVerification(Default::default()),
     )
     .unwrap_err();
@@ -410,8 +410,11 @@ fn opening_an_export_reads_only_the_manifest_and_verification_detects_its_replac
         &progress,
     )
     .unwrap();
-    assert!(matches!(opened, Outcome::ExportOpened { info, .. } if info.complete));
-    let error = run(Operation::VerifyExport(output), &progress).unwrap_err();
+    let Outcome::ExportOpened(info) = opened else {
+        panic!("expected an export")
+    };
+    assert!(info.complete);
+    let error = run(Operation::VerifyExport(info), &progress).unwrap_err();
     assert!(error.details.contains("export manifest changed"));
 }
 

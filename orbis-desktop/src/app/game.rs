@@ -5,30 +5,25 @@ use orbis_cli::install::{InstallationStatus, SeparateRollback};
 
 pub(super) enum FolderView {
     Game(GameFolder),
-    Export { path: PathBuf, info: ExportInfo },
+    Export(OpenedExport),
+}
+
+impl FolderView {
+    fn into_export(self) -> Option<OpenedExport> {
+        match self {
+            Self::Game(game) => game.parent_export,
+            Self::Export(export) => Some(export),
+        }
+    }
 }
 
 pub(super) struct GameFolder {
     pub target: GameTarget,
     // A mutation invalidates the last scan even if it stops partway through.
     pub status: Option<Box<InstallationStatus>>,
-    rollback: Option<SeparateRollback>,
+    rollback: Option<Box<SeparateRollback>>,
     confirming_rollback: bool,
-}
-
-impl FolderView {
-    pub(super) fn game(
-        target: GameTarget,
-        status: Option<Box<InstallationStatus>>,
-        rollback: Option<SeparateRollback>,
-    ) -> Self {
-        Self::Game(GameFolder {
-            target,
-            status,
-            rollback,
-            confirming_rollback: false,
-        })
-    }
+    parent_export: Option<OpenedExport>,
 }
 
 impl GameFolder {
@@ -108,7 +103,7 @@ impl GameFolder {
 impl OrbisApp {
     pub(super) fn game_view(&mut self, ui: &mut egui::Ui) {
         let folder = self.folder.as_ref().unwrap();
-        let title = if matches!(folder, FolderView::Export { .. }) {
+        let title = if matches!(folder, FolderView::Export(_)) {
             "Exported game"
         } else {
             "Game folder"
@@ -125,24 +120,27 @@ impl OrbisApp {
             });
         });
         if back {
-            self.folder = None;
+            self.folder = match self.folder.take() {
+                Some(FolderView::Game(game)) => game.parent_export.map(FolderView::Export),
+                _ => None,
+            };
             self.update_target = UpdateTargetState::Unchecked;
             return;
         }
         if refresh {
             match folder {
                 FolderView::Game(game) => self.refresh_game(game.target.clone()),
-                FolderView::Export { path, .. } => self.open_game(path.clone()),
+                FolderView::Export(info) => self.open_game(info.path().to_owned()),
             }
             return;
         }
         match folder {
             FolderView::Game(game) => game.show(ui),
-            FolderView::Export { path, info } => {
-                path_label(ui, path, "");
+            FolderView::Export(info) => {
+                path_label(ui, info.path(), "");
                 ui.add_space(12.0);
                 ui.label(heading(&info.title_id, 17.0));
-                metric(ui, "Game version", &info.version);
+                metric(ui, "Export version", info.version());
                 if !info.complete {
                     warning(
                         ui,
@@ -164,22 +162,59 @@ impl OrbisApp {
             self.reset_package(UpdateBase::default());
         }
         self.export = None;
+        self.folder = None;
         self.refresh_game(GameTarget::open(base));
     }
 
     pub(super) fn refresh_game(&mut self, target: GameTarget) {
         self.update_target = UpdateTargetState::Unchecked;
-        self.folder = Some(FolderView::game(target.clone(), None, None));
-        self.start(Operation::CheckGame { target });
+        let operation = match &self.folder {
+            Some(FolderView::Game(GameFolder {
+                parent_export: Some(info),
+                ..
+            })) => Operation::CheckExportInstallation(info.clone()),
+            _ => Operation::CheckGame {
+                target: target.clone(),
+            },
+        };
+        self.set_game(target, None, None);
+        self.start(operation);
+    }
+
+    pub(super) fn set_game(
+        &mut self,
+        target: GameTarget,
+        status: Option<Box<InstallationStatus>>,
+        rollback: Option<SeparateRollback>,
+    ) {
+        let parent_export = self.folder.take().and_then(FolderView::into_export);
+        self.folder = Some(FolderView::Game(GameFolder {
+            target,
+            status,
+            rollback: rollback.map(Box::new),
+            confirming_rollback: false,
+            parent_export,
+        }));
     }
 
     pub(super) fn game_footer(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let game = match self.folder.as_mut().unwrap() {
             FolderView::Game(game) => game,
-            FolderView::Export { path, .. } => {
-                if ui.add(theme::primary("Verify files")).clicked() {
-                    let path = path.clone();
-                    self.start(Operation::VerifyExport(path));
+            FolderView::Export(info) => {
+                let operation = ui
+                    .horizontal_wrapped(|ui| {
+                        if ui.add(theme::primary("Verify files")).clicked() {
+                            Some(Operation::VerifyExport(info.clone()))
+                        } else if info.is_base_only() && ui.button("Installation status…").clicked()
+                        {
+                            Some(Operation::CheckExportInstallation(info.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .inner;
+                if let Some(operation) = operation {
+                    self.start(operation);
                 }
                 return;
             }
@@ -219,7 +254,10 @@ impl OrbisApp {
                 let plan = game.rollback.take().unwrap();
                 game.status = None;
                 game.confirming_rollback = false;
-                self.start(Operation::RollbackSeparate { target, plan });
+                self.start(Operation::RollbackSeparate {
+                    target,
+                    plan: *plan,
+                });
             }
             return;
         }

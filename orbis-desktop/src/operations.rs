@@ -111,7 +111,8 @@ pub enum Operation {
         resume: bool,
     },
     Export(Box<install::ExportPreview>),
-    VerifyExport(PathBuf),
+    VerifyExport(install::OpenedExport),
+    CheckExportInstallation(install::OpenedExport),
     Extract {
         source: PackageSource,
         output: PathBuf,
@@ -153,7 +154,7 @@ impl Operation {
             Self::Extract { .. } => "Extracting package",
             Self::PreviewUpdate { .. } => "Checking update",
             Self::InstallUpdate { .. } => "Installing update",
-            Self::CheckGame { .. } => "Checking game folder",
+            Self::CheckGame { .. } | Self::CheckExportInstallation(_) => "Checking game folder",
             Self::RestoreBase { .. } => "Restoring base game",
             Self::RollbackSeparate { .. } => "Rolling back separate update",
             Self::RecoverBase { .. } => "Recovering game folder",
@@ -180,8 +181,8 @@ impl Operation {
             Self::CheckGame { .. } => {
                 "Choose an extracted base game or a folder with its .orbis-export.json manifest. For an interrupted merge, choose the original game folder."
             }
-            Self::VerifyExport(_) => {
-                "Check that the export drive is connected and the manifest is readable, then retry Verify files."
+            Self::VerifyExport(_) | Self::CheckExportInstallation(_) => {
+                "Check that the export drive is connected. If the folder changed, refresh it and try again."
             }
             Self::RollbackSeparate { .. } => {
                 "Keep the emulator closed. Refresh the game folder to check the installed version and available rollback target."
@@ -201,7 +202,7 @@ pub enum OutputFolder {
 
 #[derive(Debug)]
 pub enum CheckedExport {
-    Opened(PathBuf),
+    Opened(install::OpenedExport),
     Created(install::ExportReport),
 }
 
@@ -219,10 +220,7 @@ pub enum Outcome {
     UpdateTarget(std::result::Result<(), install::InstallError>),
     Verified(Box<VerificationReport>),
     ExportPreview(Box<install::ExportPreview>),
-    ExportOpened {
-        path: PathBuf,
-        info: install::ExportInfo,
-    },
+    ExportOpened(install::OpenedExport),
     ExportVerified {
         export: CheckedExport,
         report: install::DirectoryReport,
@@ -337,10 +335,18 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             install::ExportPreview::new(&base, &output, resume, progress)?,
         ))),
         Operation::Export(preview) => export(&preview, progress),
-        Operation::VerifyExport(path) => Ok(Outcome::ExportVerified {
-            report: install::verify_directory(&path, progress)?,
-            export: CheckedExport::Opened(path),
+        Operation::VerifyExport(mut opened) => Ok(Outcome::ExportVerified {
+            report: opened.verify(progress)?,
+            export: CheckedExport::Opened(opened),
         }),
+        Operation::CheckExportInstallation(opened) => {
+            let (target, status, rollback) = opened.installation_status(progress)?;
+            Ok(Outcome::GameStatus {
+                target,
+                status: Box::new(status),
+                rollback,
+            })
+        }
         Operation::PreviewUpdate {
             package,
             base,
@@ -391,10 +397,7 @@ fn check_game(target: install::GameTarget, progress: &impl ExtractProgress) -> R
     if target.update_content_id().is_none()
         && let Some(info) = install::inspect_export(&target.path)?
     {
-        return Ok(Outcome::ExportOpened {
-            path: target.path,
-            info,
-        });
+        return Ok(Outcome::ExportOpened(info));
     }
     let (status, rollback) = target.status_with_rollback(progress)?;
     Ok(Outcome::GameStatus {
