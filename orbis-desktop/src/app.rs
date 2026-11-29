@@ -285,8 +285,8 @@ impl OrbisApp {
                     export.preview = Some(plan);
                 }
             }
-            Ok(Outcome::Preview(plan)) => {
-                self.update_target = UpdateTargetState::Preview(Box::new(plan))
+            Ok(Outcome::Preview(preview)) => {
+                self.update_target = UpdateTargetState::Preview(preview)
             }
             Ok(Outcome::GameStatus {
                 target,

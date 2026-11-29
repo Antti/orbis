@@ -542,6 +542,84 @@ fn reopening_a_base_only_export_keeps_its_separate_update_and_rollback_accessibl
 }
 
 #[test]
+fn picked_export_is_checked_from_update_preview_through_confirmation() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let selected = temp.path().join("export");
+    let replacement = temp.path().join("replacement");
+    for folder in [&selected, &replacement] {
+        install::export_merged(&base, folder, SilentProgress).unwrap();
+    }
+    let pkg = temp.path().join("update.pkg");
+    fs::write(&pkg, crate::common::update("01.12", "base.txt", b"PATCH")).unwrap();
+    let manifest = selected.join(".orbis-export.json");
+    let original = fs::read(&manifest).unwrap();
+    let mut partial: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    partial["complete"] = false.into();
+    fs::write(&manifest, serde_json::to_vec(&partial).unwrap()).unwrap();
+
+    let mut app = OrbisApp::default();
+    app.open(pkg);
+    finish(&mut app);
+    app.base = UpdateBase::Pick(Some(selected.clone()));
+    click(&mut app, "Check update");
+    finish(&mut app);
+    assert!(app.update_target.preview().is_none());
+    assert!(app.notice.as_ref().unwrap().details.contains("incomplete"));
+    click(&mut app, "Done");
+
+    fs::write(&manifest, original).unwrap();
+    click(&mut app, "Check update");
+    finish(&mut app);
+    assert!(app.update_target.preview().is_some());
+    fs::rename(&selected, temp.path().join("original")).unwrap();
+    fs::rename(&replacement, &selected).unwrap();
+    click(&mut app, "Install update");
+    finish(&mut app);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .details
+            .contains("folder changed")
+    );
+    assert!(!temp.path().join(".export.orbis-install").exists());
+    assert!(!temp.path().join("export-UPDATE").exists());
+    click(&mut app, "Done");
+    click(&mut app, "Check update");
+    finish(&mut app);
+    click(&mut app, "Install update");
+    finish(&mut app);
+    assert_eq!(app.notice.as_ref().unwrap().title, "Update installed");
+}
+
+#[test]
+fn refresh_retries_discovery_when_the_first_folder_open_fails() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let selected = temp.path().join("export");
+    let detached = temp.path().join("detached");
+    install::export_merged(&base, &detached, SilentProgress).unwrap();
+    let mut app = OrbisApp::default();
+    app.open_game(selected.clone());
+    finish(&mut app);
+    assert!(app.notice.as_ref().unwrap().needs_attention());
+    click(&mut app, "Done");
+
+    fs::rename(detached, selected).unwrap();
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert_eq!(
+        app.notice.as_ref().unwrap().title,
+        "Export complete and verified"
+    );
+}
+
+#[test]
 fn refresh_rediscovers_an_export_after_its_drive_returns() {
     use orbis_cli::{SilentProgress, install};
     let temp = tempfile::tempdir().unwrap();

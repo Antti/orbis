@@ -23,6 +23,21 @@ fn readable_update(path: &Path) -> UpdatePackage {
     }
 }
 
+fn update_preview(path: &Path, base: &Path, mode: install::InstallMode) -> Box<UpdatePreview> {
+    let Outcome::Preview(preview) = run(
+        Operation::PreviewUpdate {
+            package: readable_update(path),
+            base: install::GameTarget::open(base.to_owned()),
+            mode,
+        },
+        &SilentProgress,
+    )
+    .unwrap() else {
+        panic!("expected an update preview");
+    };
+    preview
+}
+
 fn verify_report(
     path: &Path,
     metadata_only: bool,
@@ -589,28 +604,10 @@ fn previews_and_installs_updates_without_changing_the_base() {
     let dir = tempfile::tempdir().unwrap();
     let base = common::base_game(dir.path());
     let path = package(dir.path());
-    let Outcome::Preview(preview) = run(
-        Operation::PreviewUpdate {
-            package: readable_update(&path),
-            base: install::GameTarget::open(base.clone()),
-            mode: install::InstallMode::Separate,
-        },
-        &SilentProgress,
-    )
-    .unwrap() else {
-        panic!()
-    };
-    assert_eq!(preview.current_version, "01.00");
-    assert!(!preview.destination.exists());
-    let result = run(
-        Operation::InstallUpdate {
-            source: source(&path),
-            base: install::GameTarget::open(base.clone()),
-            preview: Box::new(preview),
-        },
-        &SilentProgress,
-    )
-    .unwrap();
+    let preview = update_preview(&path, &base, install::InstallMode::Separate);
+    assert_eq!(preview.plan.current_version, "01.00");
+    assert!(!preview.plan.destination.exists());
+    let result = run(Operation::InstallUpdate(preview), &SilentProgress).unwrap();
     let Outcome::UpdateInstalled { target, plan } = result else {
         panic!()
     };
@@ -629,19 +626,10 @@ fn refuses_a_changed_update_after_preview() {
         let dir = tempfile::tempdir().unwrap();
         let base = common::base_game(dir.path());
         let path = package(dir.path());
-        let pkg = orbis_pkg::Pkg::new(fs::read(&path).unwrap()).unwrap();
-        let preview = install::plan_with_mode(&pkg, &base, mode, SilentProgress).unwrap();
+        let preview = update_preview(&path, &base, mode);
 
         fs::write(&path, common::update("01.02", "new.txt", b"NEW DATA")).unwrap();
-        let failure = run(
-            Operation::InstallUpdate {
-                source: source(&path),
-                base: install::GameTarget::open(base.clone()),
-                preview: Box::new(preview),
-            },
-            &SilentProgress,
-        )
-        .unwrap_err();
+        let failure = run(Operation::InstallUpdate(preview), &SilentProgress).unwrap_err();
         assert!(failure.details.contains("changed after the preview"));
         assert!(!base.join("new.txt").exists());
         assert!(!dir.path().join("CUSA00000-UPDATE").exists());
@@ -685,23 +673,14 @@ fn confirmed_install_scans_once_while_holding_the_write_lock() {
         }
         let path = dir.path().join("next.pkg");
         fs::write(&path, common::update("01.02", "new.txt", b"NEW")).unwrap();
-        let pkg = orbis_pkg::Pkg::new(fs::read(&path).unwrap()).unwrap();
-        let mut preview = install::plan_with_mode(&pkg, &base, mode, SilentProgress).unwrap();
-        preview.available_bytes = 0; // Space can be freed between preview and confirmation.
+        let mut preview = update_preview(&path, &base, mode);
+        preview.plan.available_bytes = 0; // Space can be freed between preview and confirmation.
         let progress = ObserveScan {
             phase,
             base: base.clone(),
             scans: AtomicUsize::new(0),
         };
-        run(
-            Operation::InstallUpdate {
-                source: source(&path),
-                base: install::GameTarget::open(base),
-                preview: Box::new(preview),
-            },
-            &progress,
-        )
-        .unwrap();
+        run(Operation::InstallUpdate(preview), &progress).unwrap();
         assert_eq!(progress.scans.load(Ordering::Relaxed), 1);
     }
 }
@@ -886,28 +865,12 @@ fn merge_preview_install_and_restore_work_without_the_original_package() {
     let base = common::base_game(dir.path());
     let original_sfo = fs::read(base.join("sce_sys/param.sfo")).unwrap();
     let path = package(dir.path());
-    let Outcome::Preview(preview) = run(
-        Operation::PreviewUpdate {
-            package: readable_update(&path),
-            base: install::GameTarget::open(base.clone()),
-            mode: install::InstallMode::Merge,
-        },
-        &SilentProgress,
-    )
-    .unwrap() else {
-        panic!()
-    };
-    assert_eq!(preview.mode, install::InstallMode::Merge);
-    assert_eq!(preview.destination, fs::canonicalize(&base).unwrap());
-    let Outcome::UpdateInstalled { target, .. } = run(
-        Operation::InstallUpdate {
-            source: source(&path),
-            base: install::GameTarget::open(base.clone()),
-            preview: Box::new(preview),
-        },
-        &SilentProgress,
-    )
-    .unwrap() else {
+    let preview = update_preview(&path, &base, install::InstallMode::Merge);
+    assert_eq!(preview.plan.mode, install::InstallMode::Merge);
+    assert_eq!(preview.plan.destination, fs::canonicalize(&base).unwrap());
+    let Outcome::UpdateInstalled { target, .. } =
+        run(Operation::InstallUpdate(preview), &SilentProgress).unwrap()
+    else {
         panic!()
     };
     assert_eq!(fs::read(target.path.join("new.txt")).unwrap(), b"NEW DATA");

@@ -18,13 +18,13 @@ pub(super) enum UpdateTargetState {
     Unchecked,
     AwaitingPasscode,
     Rejected(InstallError),
-    Preview(Box<InstallPlan>),
+    Preview(Box<operations::UpdatePreview>),
 }
 
 impl UpdateTargetState {
     pub(super) fn preview(&self) -> Option<&InstallPlan> {
         match self {
-            Self::Preview(plan) => Some(plan),
+            Self::Preview(preview) => Some(&preview.plan),
             _ => None,
         }
     }
@@ -41,7 +41,7 @@ impl UpdateTargetState {
         base: &'a UpdateBase,
     ) -> UpdateControls<'a> {
         let step = match self {
-            Self::Preview(plan) => UpdateStep::Install(plan),
+            Self::Preview(preview) => UpdateStep::Install(&preview.plan),
             Self::Rejected(error) => UpdateStep::TargetRejected(error),
             Self::AwaitingPasscode => UpdateStep::EnterPasscode,
             Self::Unchecked => match &info.update.readiness {
@@ -238,15 +238,9 @@ impl OrbisApp {
         match command {
             UpdateCommand::Check | UpdateCommand::Retry => self.check_update(),
             UpdateCommand::Install(_) => {
-                if let (Some(info), Some(base)) = (&self.package, self.base.target())
-                    && let UpdateTargetState::Preview(preview) =
-                        std::mem::take(&mut self.update_target)
+                if let UpdateTargetState::Preview(preview) = std::mem::take(&mut self.update_target)
                 {
-                    self.start(Operation::InstallUpdate {
-                        source: PackageSource::new(info.path.clone(), self.passcode.clone()),
-                        base,
-                        preview,
-                    });
+                    self.start(Operation::InstallUpdate(preview));
                 }
             }
             UpdateCommand::Unavailable => {}

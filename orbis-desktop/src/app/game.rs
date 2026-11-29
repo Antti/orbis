@@ -4,8 +4,19 @@ use crate::theme::{self, heading, muted};
 use orbis_cli::install::{InstallationStatus, SeparateRollback};
 
 pub(super) enum FolderView {
+    Uninspected(PathBuf),
     Game(GameFolder),
     Export(OpenedExport),
+}
+
+impl FolderView {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Uninspected(path) => path,
+            Self::Game(game) => &game.target.path,
+            Self::Export(export) => export.path(),
+        }
+    }
 }
 
 pub(super) struct GameFolder {
@@ -18,7 +29,6 @@ pub(super) struct GameFolder {
 
 impl GameFolder {
     pub fn show(&self, ui: &mut egui::Ui) {
-        path_label(ui, &self.target.path, "");
         let Some(status) = &self.status else { return };
         let needs_attention = !status.issues.is_empty() || !status.unmanaged_directories.is_empty();
         let (mode, active) = match (status.mode, status.active_version.as_deref()) {
@@ -93,10 +103,10 @@ impl GameFolder {
 impl OrbisApp {
     pub(super) fn game_view(&mut self, ui: &mut egui::Ui) {
         let folder = self.folder.as_ref().unwrap();
-        let title = if matches!(folder, FolderView::Export(_)) {
-            "Exported game"
-        } else {
-            "Game folder"
+        let title = match folder {
+            FolderView::Uninspected(_) => "Selected folder",
+            FolderView::Game(_) => "Game folder",
+            FolderView::Export(_) => "Exported game",
         };
         let mut back = false;
         let mut refresh = false;
@@ -122,16 +132,17 @@ impl OrbisApp {
         if refresh {
             match folder {
                 FolderView::Game(game) => self.refresh_game(game.target.clone()),
-                FolderView::Export(info) => {
-                    self.start(Operation::OpenFolder(info.path().to_owned()))
+                FolderView::Uninspected(_) | FolderView::Export(_) => {
+                    self.start(Operation::OpenFolder(folder.path().to_owned()))
                 }
             }
             return;
         }
+        path_label(ui, folder.path(), "");
         match folder {
+            FolderView::Uninspected(_) => {}
             FolderView::Game(game) => game.show(ui),
             FolderView::Export(info) => {
-                path_label(ui, info.path(), "");
                 ui.add_space(12.0);
                 match info.summary() {
                     Ok(summary) => {
@@ -171,7 +182,7 @@ impl OrbisApp {
         }
         self.export = None;
         self.update_target = UpdateTargetState::Unchecked;
-        self.set_game(GameTarget::open(base.clone()), None, None);
+        self.folder = Some(FolderView::Uninspected(base.clone()));
         self.start(Operation::OpenFolder(base));
     }
 
@@ -197,6 +208,7 @@ impl OrbisApp {
 
     pub(super) fn game_footer(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let game = match self.folder.as_mut().unwrap() {
+            FolderView::Uninspected(_) => return,
             FolderView::Game(game) => game,
             FolderView::Export(info) => {
                 let operation = ui

@@ -158,16 +158,12 @@ impl ExportPreview {
 
     /// Keep the selected export bound to this preview and its confirmed copy.
     pub fn from_target(
-        mut base: GameTarget,
+        base: GameTarget,
         output: &Path,
         resume: bool,
         progress: impl ExtractProgress,
     ) -> Result<Self> {
-        if base.opened_export().is_none()
-            && let Some(export) = super::inspect_export(&base.path)?
-        {
-            base = GameTarget::from_export(export);
-        }
+        let base = base.bind_export()?;
         let (estimate, manifest) = prepare_preview(&base, output, resume, true, &progress)?;
         base.validate_complete_export()?;
         Ok(Self {

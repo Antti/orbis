@@ -99,6 +99,13 @@ impl UpdatePackage {
 }
 
 #[derive(Debug)]
+pub struct UpdatePreview {
+    source: PackageSource,
+    base: install::GameTarget,
+    pub plan: install::InstallPlan,
+}
+
+#[derive(Debug)]
 pub enum Operation {
     Inspect(PackageSource),
     Verify {
@@ -136,11 +143,7 @@ pub enum Operation {
     RecoverBase {
         target: install::GameTarget,
     },
-    InstallUpdate {
-        source: PackageSource,
-        base: install::GameTarget,
-        preview: Box<install::InstallPlan>,
-    },
+    InstallUpdate(Box<UpdatePreview>),
 }
 
 impl Operation {
@@ -153,7 +156,7 @@ impl Operation {
             Self::VerifyExport(_) => "Verifying exported files",
             Self::Extract { .. } => "Extracting package",
             Self::PreviewUpdate { .. } => "Checking update",
-            Self::InstallUpdate { .. } => "Installing update",
+            Self::InstallUpdate(_) => "Installing update",
             Self::CheckGame { .. } | Self::OpenFolder(_) => "Checking game folder",
             Self::RestoreBase { .. } => "Restoring base game",
             Self::RollbackSeparate { .. } => "Rolling back separate update",
@@ -190,7 +193,7 @@ impl Operation {
             Self::RollbackSeparate { .. } => {
                 "Keep the emulator closed. Refresh the game folder to check the installed version and available rollback target."
             }
-            Self::InstallUpdate { .. } | Self::RestoreBase { .. } | Self::RecoverBase { .. } => {
+            Self::InstallUpdate(_) | Self::RestoreBase { .. } | Self::RecoverBase { .. } => {
                 "Keep the emulator closed and retain the backup folder beside your game. Open the game folder to check its status or recover an interrupted merge."
             }
         }
@@ -228,7 +231,7 @@ pub enum Outcome {
         export: CheckedExport,
         report: install::DirectoryReport,
     },
-    Preview(install::InstallPlan),
+    Preview(Box<UpdatePreview>),
     GameStatus {
         target: install::GameTarget,
         status: Box<install::InstallationStatus>,
@@ -351,14 +354,11 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             base,
             mode,
         } => preview_update(package, base, mode, progress),
-        Operation::InstallUpdate {
-            source,
-            base,
-            preview,
-        } => {
-            let pkg = source.open_filesystem(Some((&base.path, preview.mode)), progress)?;
+        Operation::InstallUpdate(preview) => {
+            let UpdatePreview { source, base, plan } = *preview;
+            let pkg = source.open_filesystem(Some((&base.path, plan.mode)), progress)?;
             let target = base.with_update(*pkg.header().content_id())?;
-            let plan = target.apply_update(&pkg, &preview, progress)?;
+            let plan = target.apply_update(&pkg, &plan, progress)?;
             Ok(Outcome::UpdateInstalled {
                 target,
                 plan: Box::new(plan),
@@ -408,7 +408,8 @@ fn preview_update(
     progress: &impl ExtractProgress,
 ) -> Result<Outcome> {
     // A merged game can be recovered even if the selected package is no longer available.
-    let target = base.with_update(package.content_id())?;
+    let base = base.bind_export()?;
+    let target = base.clone().with_update(package.content_id())?;
     match target.merged_status(progress) {
         Ok(Some(status)) => {
             return Ok(Outcome::GameStatus {
@@ -430,7 +431,8 @@ fn preview_update(
         }
         UpdatePackage::Readable { source, .. } => {
             let pkg = source.open_filesystem(Some((&target.path, mode)), progress)?;
-            Outcome::Preview(install::plan_with_mode(&pkg, &target.path, mode, progress)?)
+            let plan = install::plan_with_mode(&pkg, &target.path, mode, progress)?;
+            Outcome::Preview(Box::new(UpdatePreview { source, base, plan }))
         }
     };
     target.validate_complete_export()?;

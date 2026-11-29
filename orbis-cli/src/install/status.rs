@@ -65,6 +65,14 @@ impl GameTarget {
         self.export.as_deref()
     }
 
+    /// Inspect a newly picked folder while preserving any earlier export selection.
+    pub fn bind_export(mut self) -> Result<Self> {
+        if self.export.is_none() {
+            self.export = super::inspect_export(&self.path)?.map(Arc::new);
+        }
+        Ok(self)
+    }
+
     pub fn for_update(path: &Path, id: ContentId) -> Result<Self> {
         Self::open(path.to_owned()).with_update(id)
     }
