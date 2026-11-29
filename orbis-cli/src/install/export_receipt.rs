@@ -45,17 +45,6 @@ impl ExportedDirectory {
                 "export destination changed before verification completed",
             ));
         }
-        let current = Dir::open_ambient_dir(path, ambient_authority())?;
-        if directory_identity(&current)? != directory_identity(&self.dir)? {
-            return Err(invalid(
-                "export destination changed before verification completed",
-            ));
-        }
-        if directory::read_manifest(&self.dir)? != self.manifest {
-            return Err(invalid(
-                "export manifest changed before verification completed",
-            ));
-        }
-        Ok(())
+        directory::check_destination(path, &self.dir, &self.manifest)
     }
 }

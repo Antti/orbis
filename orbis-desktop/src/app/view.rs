@@ -20,7 +20,7 @@ impl OrbisApp {
                     ui.label(heading("Orbis", 18.0));
                     {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.game.is_none()
+                            if self.folder.is_none()
                                 && self.export.is_none()
                                 && ui
                                     .add_enabled(
@@ -55,7 +55,7 @@ impl OrbisApp {
             || self.package.is_some()
             || self.job.is_some()
             || self.notice.is_some()
-            || self.game.is_some()
+            || self.folder.is_some()
         {
             egui::Panel::bottom("operation-bar")
                 .resizable(false)
@@ -82,13 +82,14 @@ impl OrbisApp {
                                     |ui| self.export_settings(ui, frame),
                                 );
                             }
-                        } else if self.game.is_some() {
+                        } else if self.folder.is_some() {
                             self.game_view(ui);
                         } else {
                             self.package_view(ui, frame);
                         }
                         self.result_details(ui);
-                        if self.export.is_none() && self.game.is_none() && self.package.is_some() {
+                        if self.export.is_none() && self.folder.is_none() && self.package.is_some()
+                        {
                             self.verification_details(ui, frame);
                         }
                     });
@@ -162,7 +163,7 @@ impl OrbisApp {
             ui.add_space(2.0);
             ui.label(muted(
                 ui,
-                "Drop a PlayStation 4 PKG or an extracted base game folder here.",
+                "Drop a PlayStation 4 PKG, extracted game, or Orbis export folder here.",
             ));
             ui.add_space(16.0);
             if ui
@@ -452,7 +453,7 @@ impl OrbisApp {
             self.export_footer(ui, frame);
             return;
         }
-        if self.game.is_some() {
+        if self.folder.is_some() {
             self.game_footer(ui, frame);
             return;
         }
@@ -524,6 +525,32 @@ impl OrbisApp {
             ui.label(&notice.message);
             if let Some(path) = &notice.output {
                 path_label(ui, path.path(), "Output: ");
+            }
+            if let NoticeKind::ExportCheck(report) = &notice.kind
+                && !report.issues.is_empty()
+            {
+                ui.label(heading(
+                    format!("File issues ({})", report.issues.len()),
+                    14.0,
+                ));
+                let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                egui::ScrollArea::vertical()
+                    .id_salt("export-issues")
+                    .max_height(220.0)
+                    .show_rows(ui, row_height, report.issues.len(), |ui, rows| {
+                        for issue in &report.issues[rows] {
+                            use orbis_cli::install::DirectoryIssueKind::*;
+                            let kind = match issue.kind {
+                                Changed => "Changed",
+                                Missing => "Missing",
+                                Unexpected => "Unexpected",
+                                WrongType => "Wrong type",
+                            };
+                            let label = format!("{kind} · {}", issue.path);
+                            ui.add(egui::Label::new(&label).truncate())
+                                .on_hover_text(&label);
+                        }
+                    });
             }
             if !notice.details.is_empty() {
                 egui::CollapsingHeader::new("Error details")

@@ -12,7 +12,10 @@ pub use compatibility::{
 mod directory;
 mod export;
 mod merge;
-pub use directory::{DirectoryIssue, DirectoryIssueKind, DirectoryReport, verify_directory};
+pub use directory::{
+    DirectoryIssue, DirectoryIssueKind, DirectoryReport, ExportInfo, inspect_export,
+    verify_directory,
+};
 pub use merge::{MergeStatus, merge_status};
 mod preflight;
 mod rollback;

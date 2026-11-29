@@ -6,6 +6,13 @@ use std::{fs, time::Instant};
 
 use crate::features;
 
+pub(super) fn opened_game(app: &OrbisApp) -> &game::GameFolder {
+    let Some(FolderView::Game(game)) = &app.folder else {
+        panic!("expected a game folder");
+    };
+    game
+}
+
 pub(super) fn finish(app: &mut OrbisApp) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while app.job.is_some() {
@@ -351,6 +358,117 @@ impl egui::DroppedFile for DroppedPath {
 }
 
 #[test]
+fn dropped_export_shows_its_installed_version_and_checks_the_moved_copy_on_demand() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    fs::write(base.join("notes.txt"), b"notes").unwrap();
+    let pkg = orbis_pkg::Pkg::parse(crate::common::update("01.12", "base.txt", b"PATCH")).unwrap();
+    install::install(&pkg, &base, SilentProgress).unwrap();
+    let output = temp.path().join("export");
+    install::export_merged(&base, &output, SilentProgress).unwrap();
+    let moved = temp.path().join("moved");
+    fs::rename(output, &moved).unwrap();
+    let mut app = OrbisApp::default();
+    frame(
+        &mut app,
+        egui::RawInput {
+            dropped_files: vec![Arc::new(DroppedPath(moved.clone()))],
+            ..Default::default()
+        },
+    );
+    finish(&mut app);
+    let Some(FolderView::Export { info, path }) = &app.folder else {
+        panic!("expected an export")
+    };
+    assert_eq!(path, &moved);
+    assert_eq!(info.version, "01.12");
+    assert!(info.complete && app.notice.is_none());
+    let view = frame(&mut app, Default::default());
+    assert!(
+        !view
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Install update…"))
+    );
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    let notice = app.notice.as_ref().unwrap();
+    assert_eq!(notice.title, "Export complete and verified");
+    let NoticeKind::ExportCheck(report) = &notice.kind else {
+        panic!("expected verification results")
+    };
+    assert!(report.checked_files > 0 && report.issues.is_empty());
+    click(&mut app, "Done");
+    fs::write(moved.join("base.txt"), b"CHANGED").unwrap();
+    fs::remove_file(moved.join("sce_sys/param.sfo")).unwrap();
+    fs::write(moved.join("extra.bin"), []).unwrap();
+    fs::remove_file(moved.join("notes.txt")).unwrap();
+    fs::create_dir(moved.join("notes.txt")).unwrap();
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert!(app.notice.as_ref().unwrap().needs_attention());
+    let view = frame(&mut app, Default::default());
+    for issue in [
+        "Changed · base.txt",
+        "Missing · sce_sys/param.sfo",
+        "Unexpected · extra.bin",
+        "Wrong type · notes.txt",
+    ] {
+        assert!(
+            view.nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some(issue)),
+            "{issue}"
+        );
+    }
+    assert_eq!(fs::read(moved.join("base.txt")).unwrap(), b"CHANGED");
+}
+
+#[test]
+fn invalid_and_unfinished_export_manifests_are_distinguished_from_game_installations() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let output = temp.path().join("export");
+    install::export_merged(&base, &output, SilentProgress).unwrap();
+    let manifest = output.join(".orbis-export.json");
+    let original = fs::read(&manifest).unwrap();
+    fs::write(&manifest, b"invalid").unwrap();
+    let mut app = OrbisApp::default();
+    app.open_game(output);
+    finish(&mut app);
+    assert!(app.notice.as_ref().unwrap().needs_attention());
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .details
+            .contains(".orbis-export.json")
+    );
+    assert!(opened_game(&app).status.is_none());
+    click(&mut app, "Done");
+    let mut partial: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    partial["complete"] = false.into();
+    fs::write(&manifest, serde_json::to_vec(&partial).unwrap()).unwrap();
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    assert!(matches!(&app.folder, Some(FolderView::Export { info, .. }) if !info.complete));
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    let notice = app.notice.as_ref().unwrap();
+    assert_eq!(notice.title, "Export incomplete");
+    assert!(notice.needs_attention());
+    assert!(matches!(&notice.kind, NoticeKind::ExportCheck(r) if r.issues.is_empty()));
+    click(&mut app, "Done");
+    fs::write(&manifest, original).unwrap();
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert!(matches!(&app.folder, Some(FolderView::Export { info, .. }) if info.complete));
+    assert!(!app.notice.as_ref().unwrap().needs_attention());
+}
+
+#[test]
 fn extracted_game_can_preview_retry_and_install_an_update() {
     use crate::common;
     let temp = tempfile::tempdir().unwrap();
@@ -368,7 +486,7 @@ fn extracted_game_can_preview_retry_and_install_an_update() {
     finish(&mut app);
     click(&mut app, "Open game folder in Orbis");
     finish(&mut app);
-    assert_eq!(app.game.as_ref().unwrap().target.path, base);
+    assert_eq!(opened_game(&app).target.path, base);
     assert!(
         frame(&mut app, Default::default())
             .nodes
@@ -423,7 +541,7 @@ fn extracted_game_can_preview_retry_and_install_an_update() {
     finish(&mut app);
     click(&mut app, "Done");
     finish(&mut app);
-    let game = app.game.as_ref().unwrap();
+    let game = opened_game(&app);
     assert_eq!(game.target.path, base.canonicalize().unwrap());
     assert_eq!(
         game.status.as_ref().unwrap().active_version.as_deref(),
@@ -1029,7 +1147,7 @@ fn contextual_update_accepts_a_passcode_and_rereads_the_game_on_back() {
     assert!(app.update_target.preview().is_some());
     click(&mut app, "Back to game");
     finish(&mut app);
-    assert_eq!(app.game.as_ref().unwrap().target.path, base);
+    assert_eq!(opened_game(&app).target.path, base);
     assert!(
         app.package.is_none() && app.passcode.is_none() && app.update_target.preview().is_none()
     );
@@ -1067,7 +1185,7 @@ fn update_checks_reject_a_merged_game_from_another_edition() {
         app.open_package(path.clone(), UpdateBase::Game(base.clone()));
         finish(&mut app);
         assert!(
-            app.game.is_none(),
+            app.folder.is_none(),
             "a mismatched PKG opened the recovery screen"
         );
         let tree = frame(&mut app, Default::default());
@@ -1111,7 +1229,7 @@ fn done_after_a_separate_install_rechecks_the_confirmed_edition() {
             .as_ref()
             .is_some_and(|n| n.details.contains("does not match"))
     );
-    assert!(app.game.as_ref().unwrap().status.is_none());
+    assert!(opened_game(&app).status.is_none());
     click(&mut app, "Done");
     let tree = frame(&mut app, Default::default());
     assert!(
@@ -1156,7 +1274,7 @@ fn redirecting_a_link_after_install_keeps_refresh_and_restore_on_the_installed_g
         symlink(&second, &link).unwrap();
         click(&mut app, "Done");
         finish(&mut app);
-        let game = app.game.as_ref().unwrap();
+        let game = opened_game(&app);
         assert_eq!(
             game.status.as_ref().unwrap().active_version.as_deref(),
             Some("01.12")
@@ -1261,7 +1379,7 @@ fn locked_update_can_restore_or_recover_a_merged_target_without_the_pkg() {
         finish(&mut app);
 
         click(&mut app, "Back");
-        assert!(app.game.is_none() && app.job.is_none());
+        assert!(app.folder.is_none() && app.job.is_none());
         click(&mut app, "Check update");
         finish(&mut app);
         click(&mut app, button);
@@ -1293,13 +1411,13 @@ fn back_from_a_merged_target_waits_for_an_explicit_update_check() {
     app.open_package(path.clone(), UpdateBase::Game(base.clone()));
     finish(&mut app);
     click(&mut app, "Back");
-    assert!(app.game.is_none() && app.job.is_none() && app.update_target.preview().is_none());
+    assert!(app.folder.is_none() && app.job.is_none() && app.update_target.preview().is_none());
     assert_eq!(app.package.as_ref().unwrap().path, path);
     assert_eq!(app.base.path(), Some(&base));
     click(&mut app, "Check update");
     finish(&mut app);
     assert_eq!(
-        app.game.as_ref().unwrap().status.as_ref().unwrap().mode,
+        opened_game(&app).status.as_ref().unwrap().mode,
         InstallMode::Merge
     );
     click(&mut app, "Refresh");
@@ -1420,7 +1538,7 @@ fn separate_rollback_confirms_the_versions_and_refreshes_the_game_folder() {
         assert_eq!(app.notice.as_ref().unwrap().title, "Rollback complete");
         click(&mut app, "Done");
         finish(&mut app);
-        let report = app.game.as_ref().unwrap().status.as_ref().unwrap();
+        let report = opened_game(&app).status.as_ref().unwrap();
         assert_eq!(report.active_version.as_deref(), expected);
         assert!(report.rollback_version.is_none());
         let view = frame(&mut app, Default::default());

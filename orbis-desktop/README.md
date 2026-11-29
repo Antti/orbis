@@ -55,6 +55,12 @@ flagged before extraction. macOS installer `.pkg` files cannot be read by Orbis.
   to see the active version. For a merged update, **Restore base** restores
   replaced originals and removes update-only files. An interrupted merge offers
   **Recover base**. Restoring or recovering a game works without the PKG.
+- **Verify files** (added after v0.6.0) checks an existing Orbis export. Drop the
+  copied folder onto the window or use **Open game folder…**. Orbis reads
+  `.orbis-export.json` to show the exported game version. Click **Verify files**
+  to check the copy. The result shows the file count and paths that are missing,
+  changed, unexpected, or of the wrong type. An unfinished export is labeled
+  **Incomplete** even if all its current files match.
 - **Cancel:** stops cooperatively between work chunks. Completed extraction files
   remain. Closing during work offers to cancel and waits for cleanup before exit.
 - **Show in folder:** opens the output directory after extraction or installation.
@@ -100,7 +106,8 @@ untouched. The preview shows how many files can be reused, how much data remains
 to copy, and the space reserve for missing files, including filesystem
 overhead. **Export and verify** rechecks the source paths, versions, and hashes
 under the install lock before copying. If they have changed, check the export
-again. Orbis verifies the copied files before reporting success.
+again. Orbis verifies the copied files before reporting success. Source builds
+show file differences in the same results view as **Verify files**.
 Replacing the destination or rewriting its manifest makes verification fail.
 Keep the emulator stopped and source files unchanged. A cancelled resumable copy retains completed files;
 repeat the same selection to continue. If verification is cancelled after the

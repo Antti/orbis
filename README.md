@@ -90,8 +90,10 @@ orbis verify-dir ./merged-game
 
 Use `--resume` from the first run. If the copy is interrupted, repeat the command
 to check completed files and copy what's missing. Add `--dry-run` to see how much
-is left to copy. After moving the export to another drive, open a terminal in the
-moved folder and run `orbis verify-dir .` to check its files against the SHA-256 manifest.
+is left to copy. After copying or moving an export to another drive, drop the
+destination folder onto a source build of Orbis and click **Verify files**.
+Orbis checks the copy against its SHA-256 manifest and lists any file differences.
+In v0.6.0, run `orbis verify-dir .` from the copied folder.
 [Export destinations, space requirements, and exFAT](orbis-cli/README.md#export-a-merged-game)
 
 ## Build from source

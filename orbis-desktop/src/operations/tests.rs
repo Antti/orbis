@@ -247,10 +247,7 @@ fn resume_confirmation_hashes_sources_once_under_the_install_lock() {
     let result = run(Operation::Export(preview), &progress).unwrap();
     assert!(matches!(
         result,
-        Outcome::Finished {
-            incomplete: false,
-            ..
-        }
+        Outcome::ExportVerified { report, .. } if report.complete && report.issues.is_empty()
     ));
     assert_eq!(progress.passes.load(Ordering::SeqCst), 1);
     assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"BASE");
@@ -270,10 +267,7 @@ fn export_previews_resumes_and_verifies_without_a_package_or_source_changes() {
     let result = run(Operation::Export(preview), &SilentProgress).unwrap();
     assert!(matches!(
         result,
-        Outcome::Finished {
-            incomplete: false,
-            ..
-        }
+        Outcome::ExportVerified { report, .. } if report.complete && report.issues.is_empty()
     ));
     assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"UPDATED");
     assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"BASE");
@@ -348,6 +342,12 @@ fn cancellation_during_export_verification_preserves_the_copy_and_reports_cancel
     assert!(error.cancelled);
     assert!(error.details.contains("Export created"));
     assert!(output.join("base.txt").is_file());
+    let error = run(
+        Operation::VerifyExport(output.clone()),
+        &CancelVerification(Default::default()),
+    )
+    .unwrap_err();
+    assert!(error.cancelled);
     assert!(
         install::verify_directory(&output, SilentProgress)
             .unwrap()
@@ -371,17 +371,48 @@ fn automatic_export_verification_reports_corrupt_output_without_changing_sources
         let base = common::base_game(dir.path());
         let output = dir.path().join("merged");
         let preview = export_preview(&base, &output, resume);
-        let Outcome::Finished {
-            title, incomplete, ..
-        } = run(Operation::Export(preview), &Corrupt(output.clone())).unwrap()
+        let Outcome::ExportVerified { report, .. } =
+            run(Operation::Export(preview), &Corrupt(output.clone())).unwrap()
         else {
             panic!()
         };
-        assert!(incomplete);
-        assert_eq!(title, "Export verification failed");
+        assert!(report.complete);
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].path, "base.txt");
+        assert_eq!(report.issues[0].kind, install::DirectoryIssueKind::Changed);
         assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"FAIL");
         assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"BASE");
     }
+}
+
+#[test]
+fn opening_an_export_reads_only_the_manifest_and_verification_detects_its_replacement() {
+    struct ChangeManifest(PathBuf);
+    impl ExtractProgress for ChangeManifest {
+        fn phase(&self, name: &str) {
+            if name == "Verifying exported files" {
+                let mut data: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&self.0).unwrap()).unwrap();
+                data["complete"] = false.into();
+                fs::write(&self.0, serde_json::to_vec(&data).unwrap()).unwrap();
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = common::base_game(temp.path());
+    let output = temp.path().join("export");
+    install::export_merged(&base, &output, SilentProgress).unwrap();
+    let progress = ChangeManifest(output.join(".orbis-export.json"));
+    let opened = run(
+        Operation::CheckGame {
+            target: install::GameTarget::open(output.clone()),
+        },
+        &progress,
+    )
+    .unwrap();
+    assert!(matches!(opened, Outcome::ExportOpened { info, .. } if info.complete));
+    let error = run(Operation::VerifyExport(output), &progress).unwrap_err();
+    assert!(error.details.contains("export manifest changed"));
 }
 
 #[cfg(unix)]

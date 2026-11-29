@@ -41,6 +41,11 @@ pub struct GameTarget {
 }
 
 impl GameTarget {
+    /// The PKG identity that later status and recovery actions must still match.
+    pub fn update_content_id(&self) -> Option<&ContentId> {
+        self.update.as_ref()
+    }
+
     pub fn open(path: PathBuf) -> Self {
         Self { path, update: None }
     }

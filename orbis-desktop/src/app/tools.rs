@@ -321,7 +321,7 @@ impl OrbisApp {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{DroppedPath, click, finish, frame};
+    use super::super::tests::{DroppedPath, click, finish, frame, opened_game};
     use super::*;
     use orbis_cli::{SilentProgress, install::ExportPreview};
     use std::fs;
@@ -345,7 +345,7 @@ mod tests {
         fs::write(&path, crate::common::update("01.12", "base.txt", b"PATCH")).unwrap();
         app.open(path);
         finish(&mut app);
-        assert!(app.game.is_none());
+        assert!(app.folder.is_none());
         app.base = UpdateBase::Pick(Some(base.clone()));
         click(&mut app, "Check update");
         finish(&mut app);
@@ -353,7 +353,7 @@ mod tests {
         finish(&mut app);
         assert_eq!(app.notice.as_ref().unwrap().title, "Update installed");
         click(&mut app, "Done");
-        assert!(app.package.is_some() && app.game.is_none() && app.job.is_none());
+        assert!(app.package.is_some() && app.folder.is_none() && app.job.is_none());
 
         frame(
             &mut app,
@@ -399,7 +399,7 @@ mod tests {
         click(&mut app, "Done");
         click(&mut app, "Back");
         assert!(app.export.is_none());
-        assert_eq!(app.game.as_ref().unwrap().target.path, base);
+        assert_eq!(opened_game(&app).target.path, base);
     }
 
     #[test]

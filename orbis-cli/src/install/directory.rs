@@ -1,6 +1,7 @@
 //! Portable export inventories. These hashes detect changes, not authenticity.
 use super::{Result, invalid, storage};
 use crate::ExtractProgress;
+use crate::fs_output::directory_identity;
 use crate::inventory::FileRecord;
 pub use crate::inventory::{DirectoryIssue, DirectoryIssueKind};
 use cap_std::{ambient_authority, fs::Dir};
@@ -33,8 +34,37 @@ pub struct DirectoryReport {
     pub issues: Vec<DirectoryIssue>,
 }
 
+/// Metadata shown when opening an export, before reading any game files.
+#[derive(Debug)]
+pub struct ExportInfo {
+    pub title_id: String,
+    pub version: String,
+    pub complete: bool,
+}
+
+/// Returns None for a folder without an export manifest. A present but unreadable
+/// manifest is an error so that a damaged export is still distinguished from a base game.
+pub fn inspect_export(path: &Path) -> Result<Option<ExportInfo>> {
+    let dir = Dir::open_ambient_dir(path, ambient_authority())?;
+    if !storage::exists(&dir, MANIFEST)? {
+        return Ok(None);
+    }
+    let manifest = read_manifest(&dir)?;
+    Ok(Some(ExportInfo {
+        title_id: manifest.title_id,
+        version: manifest.update_version.unwrap_or(manifest.base_version),
+        complete: manifest.complete,
+    }))
+}
+
 pub(super) fn read_manifest(dir: &Dir) -> Result<ExportManifest> {
-    let manifest: ExportManifest = storage::read_json(dir, MANIFEST)?;
+    let manifest: ExportManifest =
+        crate::inventory::read_json(dir, MANIFEST).map_err(|error| match error {
+            crate::inventory::InventoryError::Json { source } => {
+                invalid(format!("Invalid {MANIFEST}: {source}"))
+            }
+            other => other.into(),
+        })?;
     if manifest.schema_version != 1 {
         return Err(invalid("unsupported export manifest version"));
     }
@@ -86,7 +116,24 @@ pub(super) fn read_manifest(dir: &Dir) -> Result<ExportManifest> {
 pub fn verify_directory(path: &Path, progress: impl ExtractProgress) -> Result<DirectoryReport> {
     let dir = Dir::open_ambient_dir(path, ambient_authority())?;
     let manifest = read_manifest(&dir)?;
-    verify_open_directory(&dir, &manifest, &progress)
+    let report = verify_open_directory(&dir, &manifest, &progress)?;
+    check_destination(path, &dir, &manifest)?;
+    Ok(report)
+}
+
+pub(super) fn check_destination(path: &Path, dir: &Dir, manifest: &ExportManifest) -> Result<()> {
+    let current = Dir::open_ambient_dir(path, ambient_authority())?;
+    if directory_identity(&current)? != directory_identity(dir)? {
+        return Err(invalid(
+            "export destination changed before verification completed",
+        ));
+    }
+    if read_manifest(&current)? != *manifest {
+        return Err(invalid(
+            "export manifest changed before verification completed",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn verify_open_directory(

@@ -10,7 +10,8 @@ mod tests;
 mod tools;
 mod update;
 mod view;
-use orbis_cli::install::{GameTarget, InstallMode};
+use game::FolderView;
+use orbis_cli::install::{DirectoryReport, ExportInfo, GameTarget, InstallMode};
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
@@ -38,11 +39,16 @@ enum NoticeKind {
     Success,
     Attention,
     RefreshGame(GameTarget),
+    ExportCheck(DirectoryReport),
 }
 
 impl Notice {
     fn needs_attention(&self) -> bool {
-        matches!(self.kind, NoticeKind::Attention)
+        match &self.kind {
+            NoticeKind::Attention => true,
+            NoticeKind::ExportCheck(report) => !report.complete || !report.issues.is_empty(),
+            _ => false,
+        }
     }
 }
 
@@ -78,7 +84,7 @@ pub struct OrbisApp {
     base: UpdateBase,
     update_target: UpdateTargetState,
     mode: InstallMode,
-    game: Option<game::GameFolder>,
+    folder: Option<FolderView>,
     job: Option<Job>,
     notice: Option<Notice>,
     warnings: Details,
@@ -130,7 +136,7 @@ impl OrbisApp {
         }
         self.base = base;
         self.update_target = UpdateTargetState::Unchecked;
-        self.game = None;
+        self.folder = None;
         self.folder_name.clear();
         self.resume = false;
     }
@@ -191,7 +197,7 @@ impl OrbisApp {
         self.update_target = UpdateTargetState::Unchecked;
         let kind = match refresh {
             Some(target) => {
-                self.game = Some(game::GameFolder::new(target.clone(), None, None));
+                self.folder = Some(FolderView::game(target.clone(), None, None));
                 NoticeKind::RefreshGame(target)
             }
             None => NoticeKind::Success,
@@ -282,7 +288,7 @@ impl OrbisApp {
                 rollback,
             }) => {
                 self.update_target = UpdateTargetState::Unchecked;
-                self.game = Some(game::GameFolder::new(target, Some(status), rollback));
+                self.folder = Some(FolderView::game(target, Some(status), rollback));
             }
             Ok(Outcome::GameChanged {
                 target,
@@ -312,6 +318,12 @@ impl OrbisApp {
                 );
                 let refresh = (from_game || plan.mode == InstallMode::Merge).then_some(target);
                 self.finish_game_action(title, message, plan.destination, refresh);
+            }
+            Ok(Outcome::ExportOpened { path, info }) => {
+                self.folder = Some(FolderView::Export { path, info });
+            }
+            Ok(Outcome::ExportVerified { export, report }) => {
+                self.show_export_check(export, report);
             }
             Ok(Outcome::Finished {
                 title,
@@ -354,10 +366,59 @@ impl OrbisApp {
         }
     }
 
+    fn show_export_check(&mut self, export: operations::CheckedExport, report: DirectoryReport) {
+        let version = report
+            .update_version
+            .as_ref()
+            .unwrap_or(&report.base_version);
+        let title = if !report.complete {
+            "Export incomplete"
+        } else if !report.issues.is_empty() {
+            "Export verification failed"
+        } else {
+            "Export complete and verified"
+        };
+        let count = report.checked_files;
+        let files = if count == 1 { "file" } else { "files" };
+        let checked = format!("Checked {count} {files} against the export manifest.");
+        let (message, output) = match export {
+            operations::CheckedExport::Created(export) => {
+                self.update_target.discard_preview();
+                (
+                    format!(
+                        "{} · Version {version}\n{checked} Exported {}.",
+                        report.title_id,
+                        human_size(export.bytes)
+                    ),
+                    Some(OutputFolder::Directory(export.destination)),
+                )
+            }
+            operations::CheckedExport::Opened(path) => {
+                // A resumed export can have a newer manifest than the one opened in the folder view.
+                self.folder = Some(FolderView::Export {
+                    path,
+                    info: ExportInfo {
+                        title_id: report.title_id.clone(),
+                        version: version.clone(),
+                        complete: report.complete,
+                    },
+                });
+                (checked, None)
+            }
+        };
+        self.notice = Some(Notice {
+            title: title.into(),
+            message,
+            details: String::new(),
+            output,
+            kind: NoticeKind::ExportCheck(report),
+        });
+    }
+
     fn choose_game(&mut self, frame: &eframe::Frame) {
         if let Some(base) = rfd::FileDialog::new()
             .set_parent(frame)
-            .set_title("Open extracted base game folder")
+            .set_title("Open a game or export folder")
             .pick_folder()
         {
             self.open_game(base);
@@ -407,7 +468,7 @@ impl eframe::App for OrbisApp {
             } else if let Some(file) = dropped.first() {
                 let path = file.path().to_owned();
                 if let UpdateBase::Game(base) = &self.base
-                    && self.game.is_none()
+                    && self.folder.is_none()
                     && self.export.is_none()
                     && !path.is_dir()
                 {
