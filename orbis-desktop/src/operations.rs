@@ -112,7 +112,7 @@ pub enum Operation {
     },
     Export(Box<install::ExportPreview>),
     VerifyExport(install::OpenedExport),
-    CheckExportInstallation(install::OpenedExport),
+    OpenFolder(PathBuf),
     Extract {
         source: PackageSource,
         output: PathBuf,
@@ -120,7 +120,7 @@ pub enum Operation {
     },
     PreviewUpdate {
         package: UpdatePackage,
-        base: PathBuf,
+        base: install::GameTarget,
         mode: install::InstallMode,
     },
     CheckGame {
@@ -138,7 +138,7 @@ pub enum Operation {
     },
     InstallUpdate {
         source: PackageSource,
-        base: PathBuf,
+        base: install::GameTarget,
         preview: Box<install::InstallPlan>,
     },
 }
@@ -154,7 +154,7 @@ impl Operation {
             Self::Extract { .. } => "Extracting package",
             Self::PreviewUpdate { .. } => "Checking update",
             Self::InstallUpdate { .. } => "Installing update",
-            Self::CheckGame { .. } | Self::CheckExportInstallation(_) => "Checking game folder",
+            Self::CheckGame { .. } | Self::OpenFolder(_) => "Checking game folder",
             Self::RestoreBase { .. } => "Restoring base game",
             Self::RollbackSeparate { .. } => "Rolling back separate update",
             Self::RecoverBase { .. } => "Recovering game folder",
@@ -178,10 +178,13 @@ impl Operation {
             Self::PreviewUpdate { .. } => {
                 "Use a newer full-file update PKG with the same title and content IDs as the base game."
             }
-            Self::CheckGame { .. } => {
+            Self::CheckGame { target } if target.opened_export().is_some() => {
+                "To select a changed folder, use Refresh on the Exported game screen. From Game folder, choose Back first."
+            }
+            Self::CheckGame { .. } | Self::OpenFolder(_) => {
                 "Choose an extracted base game or a folder with its .orbis-export.json manifest. For an interrupted merge, choose the original game folder."
             }
-            Self::VerifyExport(_) | Self::CheckExportInstallation(_) => {
+            Self::VerifyExport(_) => {
                 "Check that the export drive is connected. If the folder changed, refresh it and try again."
             }
             Self::RollbackSeparate { .. } => {
@@ -339,14 +342,10 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             report: opened.verify(progress)?,
             export: CheckedExport::Opened(opened),
         }),
-        Operation::CheckExportInstallation(opened) => {
-            let (target, status, rollback) = opened.installation_status(progress)?;
-            Ok(Outcome::GameStatus {
-                target,
-                status: Box::new(status),
-                rollback,
-            })
-        }
+        Operation::OpenFolder(path) => match install::inspect_export(&path)? {
+            Some(export) => Ok(Outcome::ExportOpened(export)),
+            None => check_game(install::GameTarget::open(path), progress),
+        },
         Operation::PreviewUpdate {
             package,
             base,
@@ -357,9 +356,9 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             base,
             preview,
         } => {
-            let pkg = source.open_filesystem(Some((&base, preview.mode)), progress)?;
-            let target = install::GameTarget::for_update(&base, *pkg.header().content_id())?;
-            let plan = preview.apply(&pkg, &target.path, progress)?;
+            let pkg = source.open_filesystem(Some((&base.path, preview.mode)), progress)?;
+            let target = base.with_update(*pkg.header().content_id())?;
+            let plan = target.apply_update(&pkg, &preview, progress)?;
             Ok(Outcome::UpdateInstalled {
                 target,
                 plan: Box::new(plan),
@@ -394,11 +393,6 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
 }
 
 fn check_game(target: install::GameTarget, progress: &impl ExtractProgress) -> Result<Outcome> {
-    if target.update_content_id().is_none()
-        && let Some(info) = install::inspect_export(&target.path)?
-    {
-        return Ok(Outcome::ExportOpened(info));
-    }
     let (status, rollback) = target.status_with_rollback(progress)?;
     Ok(Outcome::GameStatus {
         target,
@@ -409,12 +403,12 @@ fn check_game(target: install::GameTarget, progress: &impl ExtractProgress) -> R
 
 fn preview_update(
     package: UpdatePackage,
-    base: PathBuf,
+    base: install::GameTarget,
     mode: install::InstallMode,
     progress: &impl ExtractProgress,
 ) -> Result<Outcome> {
     // A merged game can be recovered even if the selected package is no longer available.
-    let target = install::GameTarget::for_update(&base, package.content_id())?;
+    let target = base.with_update(package.content_id())?;
     match target.merged_status(progress) {
         Ok(Some(status)) => {
             return Ok(Outcome::GameStatus {
@@ -430,20 +424,17 @@ fn preview_update(
         Ok(None) => {}
     }
 
-    match package {
-        UpdatePackage::Locked(update) => Ok(Outcome::UpdateTarget(
-            update.check_target(&target.path, mode),
-        )),
+    let outcome = match package {
+        UpdatePackage::Locked(update) => {
+            Outcome::UpdateTarget(update.check_target(&target.path, mode))
+        }
         UpdatePackage::Readable { source, .. } => {
             let pkg = source.open_filesystem(Some((&target.path, mode)), progress)?;
-            Ok(Outcome::Preview(install::plan_with_mode(
-                &pkg,
-                &target.path,
-                mode,
-                progress,
-            )?))
+            Outcome::Preview(install::plan_with_mode(&pkg, &target.path, mode, progress)?)
         }
-    }
+    };
+    target.validate_selection()?;
+    Ok(outcome)
 }
 
 fn export(preview: &install::ExportPreview, progress: &impl ExtractProgress) -> Result<Outcome> {

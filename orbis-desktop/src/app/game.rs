@@ -8,22 +8,12 @@ pub(super) enum FolderView {
     Export(OpenedExport),
 }
 
-impl FolderView {
-    fn into_export(self) -> Option<OpenedExport> {
-        match self {
-            Self::Game(game) => game.parent_export,
-            Self::Export(export) => Some(export),
-        }
-    }
-}
-
 pub(super) struct GameFolder {
     pub target: GameTarget,
     // A mutation invalidates the last scan even if it stops partway through.
     pub status: Option<Box<InstallationStatus>>,
-    rollback: Option<Box<SeparateRollback>>,
+    rollback: Option<SeparateRollback>,
     confirming_rollback: bool,
-    parent_export: Option<OpenedExport>,
 }
 
 impl GameFolder {
@@ -121,7 +111,9 @@ impl OrbisApp {
         });
         if back {
             self.folder = match self.folder.take() {
-                Some(FolderView::Game(game)) => game.parent_export.map(FolderView::Export),
+                Some(FolderView::Game(game)) => {
+                    game.target.opened_export().cloned().map(FolderView::Export)
+                }
                 _ => None,
             };
             self.update_target = UpdateTargetState::Unchecked;
@@ -139,19 +131,33 @@ impl OrbisApp {
             FolderView::Export(info) => {
                 path_label(ui, info.path(), "");
                 ui.add_space(12.0);
-                ui.label(heading(&info.title_id, 17.0));
-                metric(ui, "Export version", info.version());
-                if !info.complete {
-                    warning(
-                        ui,
-                        "Incomplete export. The export manifest records an unfinished copy.",
-                    );
-                }
-                if self.job.is_none() && self.notice.is_none() {
-                    ui.label(muted(
-                        ui,
-                        "Verify files to check this copy against its export manifest.",
-                    ));
+                match info.summary() {
+                    Ok(summary) => {
+                        ui.label(heading(&summary.title_id, 17.0));
+                        metric(ui, "Export version", summary.version());
+                        if !summary.complete {
+                            warning(
+                                ui,
+                                "Incomplete export. The export manifest records an unfinished copy.",
+                            );
+                        }
+                        if self.job.is_none() && self.notice.is_none() {
+                            ui.label(muted(
+                                ui,
+                                "Verify files to check this copy against its export manifest.",
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        warning(
+                            ui,
+                            &format!(
+                                "Cannot read .orbis-export.json. {}",
+                                operations::Failure::from_error(error).details
+                            ),
+                        );
+                        ui.label(muted(ui, "Repair the manifest and choose Refresh to verify files. You can still check the installation and restore a managed update."));
+                    }
                 }
             }
         }
@@ -162,23 +168,15 @@ impl OrbisApp {
             self.reset_package(UpdateBase::default());
         }
         self.export = None;
-        self.folder = None;
-        self.refresh_game(GameTarget::open(base));
+        self.update_target = UpdateTargetState::Unchecked;
+        self.set_game(GameTarget::open(base.clone()), None, None);
+        self.start(Operation::OpenFolder(base));
     }
 
     pub(super) fn refresh_game(&mut self, target: GameTarget) {
         self.update_target = UpdateTargetState::Unchecked;
-        let operation = match &self.folder {
-            Some(FolderView::Game(GameFolder {
-                parent_export: Some(info),
-                ..
-            })) => Operation::CheckExportInstallation(info.clone()),
-            _ => Operation::CheckGame {
-                target: target.clone(),
-            },
-        };
-        self.set_game(target, None, None);
-        self.start(operation);
+        self.set_game(target.clone(), None, None);
+        self.start(Operation::CheckGame { target });
     }
 
     pub(super) fn set_game(
@@ -187,13 +185,11 @@ impl OrbisApp {
         status: Option<Box<InstallationStatus>>,
         rollback: Option<SeparateRollback>,
     ) {
-        let parent_export = self.folder.take().and_then(FolderView::into_export);
         self.folder = Some(FolderView::Game(GameFolder {
             target,
             status,
-            rollback: rollback.map(Box::new),
+            rollback,
             confirming_rollback: false,
-            parent_export,
         }));
     }
 
@@ -203,11 +199,15 @@ impl OrbisApp {
             FolderView::Export(info) => {
                 let operation = ui
                     .horizontal_wrapped(|ui| {
-                        if ui.add(theme::primary("Verify files")).clicked() {
+                        let summary = info.summary();
+                        if summary.is_ok() && ui.add(theme::primary("Verify files")).clicked() {
                             Some(Operation::VerifyExport(info.clone()))
-                        } else if info.is_base_only() && ui.button("Installation status…").clicked()
+                        } else if summary.map_or(true, |s| s.is_base_only())
+                            && ui.button("Installation status…").clicked()
                         {
-                            Some(Operation::CheckExportInstallation(info.clone()))
+                            Some(Operation::CheckGame {
+                                target: GameTarget::from_export(info.clone()),
+                            })
                         } else {
                             None
                         }
@@ -219,6 +219,10 @@ impl OrbisApp {
                 return;
             }
         };
+        let usable_base = game
+            .target
+            .opened_export()
+            .is_none_or(|e| e.summary().is_ok_and(|s| s.complete));
         let target = game.target.clone();
         let base = target.path.clone();
         let state = game.status.as_ref().map(|s| (s.mode, s.pending_recovery));
@@ -254,22 +258,19 @@ impl OrbisApp {
                 let plan = game.rollback.take().unwrap();
                 game.status = None;
                 game.confirming_rollback = false;
-                self.start(Operation::RollbackSeparate {
-                    target,
-                    plan: *plan,
-                });
+                self.start(Operation::RollbackSeparate { target, plan });
             }
             return;
         }
-        let mut choose_update = false;
+        let mut update_base = None;
         let mut operation = None;
         ui.horizontal_wrapped(|ui| match state {
             Some((InstallMode::Separate, false)) => {
-                if healthy && ui.add(theme::primary("Install update…")).clicked() {
-                    choose_update = true;
+                if usable_base && healthy && ui.add(theme::primary("Install update…")).clicked() {
+                    update_base = Some(UpdateBase::Game(game.target.clone()));
                     return;
                 }
-                if ui.button("Export this game…").clicked() {
+                if usable_base && ui.button("Export this game…").clicked() {
                     self.export = Some(tools::ExportState::from_base(base.clone()));
                 }
                 if let Some(plan) = &game.rollback {
@@ -303,8 +304,8 @@ impl OrbisApp {
             }
             _ => {}
         });
-        if choose_update {
-            self.choose_package(frame, UpdateBase::Game(base));
+        if let Some(base) = update_base {
+            self.choose_package(frame, base);
         } else if let Some(operation) = operation {
             self.start(operation);
         }

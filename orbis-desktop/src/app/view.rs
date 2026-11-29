@@ -101,7 +101,7 @@ impl OrbisApp {
         if let UpdateBase::Game(base) = &self.base {
             let base = base.clone();
             ui.label(heading("Install update", 21.0));
-            path_label(ui, &base, "Game folder: ");
+            path_label(ui, &base.path, "Game folder: ");
             if let Some(info) = &self.package {
                 path_label(ui, &info.path, "Selected PKG: ");
             }
@@ -111,7 +111,8 @@ impl OrbisApp {
                         self.choose_package(frame, UpdateBase::Game(base.clone()));
                     }
                     if ui.button("Back to game").clicked() {
-                        self.open_game(base);
+                        self.reset_package(UpdateBase::default());
+                        self.refresh_game(base);
                     }
                 });
             });

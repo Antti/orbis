@@ -382,8 +382,8 @@ fn dropped_export_shows_its_installed_version_and_checks_the_moved_copy_on_deman
         panic!("expected an export")
     };
     assert_eq!(info.path(), moved);
-    assert_eq!(info.version(), "01.12");
-    assert!(info.complete && app.notice.is_none());
+    assert_eq!(info.summary().unwrap().version(), "01.12");
+    assert!(info.summary().unwrap().complete && app.notice.is_none());
     let view = frame(&mut app, Default::default());
     assert!(
         !view
@@ -438,22 +438,25 @@ fn invalid_and_unfinished_export_manifests_are_distinguished_from_game_installat
     let mut app = OrbisApp::default();
     app.open_game(output);
     finish(&mut app);
-    assert!(app.notice.as_ref().unwrap().needs_attention());
+    let view = frame(&mut app, Default::default());
     assert!(
-        app.notice
-            .as_ref()
-            .unwrap()
-            .details
-            .contains(".orbis-export.json")
+        view.nodes
+            .iter()
+            .any(|(_, n)| n.value().is_some_and(|v| v.contains(".orbis-export.json")))
     );
-    assert!(opened_game(&app).status.is_none());
-    click(&mut app, "Done");
+    assert!(
+        view.nodes
+            .iter()
+            .all(|(_, n)| n.label() != Some("Verify files"))
+    );
     let mut partial: serde_json::Value = serde_json::from_slice(&original).unwrap();
     partial["complete"] = false.into();
     fs::write(&manifest, serde_json::to_vec(&partial).unwrap()).unwrap();
     click(&mut app, "Refresh");
     finish(&mut app);
-    assert!(matches!(&app.folder, Some(FolderView::Export(info)) if !info.complete));
+    assert!(
+        matches!(&app.folder, Some(FolderView::Export(info)) if !info.summary().unwrap().complete)
+    );
     click(&mut app, "Verify files");
     finish(&mut app);
     let notice = app.notice.as_ref().unwrap();
@@ -464,7 +467,9 @@ fn invalid_and_unfinished_export_manifests_are_distinguished_from_game_installat
     fs::write(&manifest, original).unwrap();
     click(&mut app, "Verify files");
     finish(&mut app);
-    assert!(matches!(&app.folder, Some(FolderView::Export(info)) if info.complete));
+    assert!(
+        matches!(&app.folder, Some(FolderView::Export(info)) if info.summary().unwrap().complete)
+    );
     assert!(!app.notice.as_ref().unwrap().needs_attention());
 }
 
@@ -501,6 +506,14 @@ fn reopening_a_base_only_export_keeps_its_separate_update_and_rollback_accessibl
             .as_deref(),
         Some("01.12")
     );
+    click(&mut app, "Back");
+    let manifest = output.join(".orbis-export.json");
+    let original = fs::read(&manifest).unwrap();
+    fs::write(&manifest, b"damaged").unwrap();
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    click(&mut app, "Installation status…");
+    finish(&mut app);
     click(&mut app, "Restore base 01.00…");
     click(&mut app, "Confirm restore");
     finish(&mut app);
@@ -517,6 +530,9 @@ fn reopening_a_base_only_export_keeps_its_separate_update_and_rollback_accessibl
     );
     assert!(!output.with_file_name("export-UPDATE").exists());
     click(&mut app, "Back");
+    fs::write(manifest, original).unwrap();
+    click(&mut app, "Refresh");
+    finish(&mut app);
     click(&mut app, "Verify files");
     finish(&mut app);
     assert_eq!(
@@ -538,8 +554,15 @@ fn replacing_an_opened_export_requires_refresh_before_checking_the_new_directory
     let mut app = OrbisApp::default();
     app.open(selected.clone());
     finish(&mut app);
+    click(&mut app, "Installation status…");
+    finish(&mut app);
     fs::rename(&selected, temp.path().join("original")).unwrap();
     fs::rename(replacement, selected).unwrap();
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    assert!(app.notice.as_ref().unwrap().message.contains("Back first"));
+    click(&mut app, "Done");
+    click(&mut app, "Back");
     for action in ["Verify files", "Installation status…"] {
         click(&mut app, action);
         finish(&mut app);
@@ -548,6 +571,127 @@ fn replacing_an_opened_export_requires_refresh_before_checking_the_new_directory
         assert!(notice.details.contains("Refresh"), "{}", notice.details);
         click(&mut app, "Done");
     }
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert_eq!(
+        app.notice.as_ref().unwrap().title,
+        "Export complete and verified"
+    );
+}
+
+#[test]
+fn an_update_from_export_status_stays_with_that_copy_through_preview_and_install() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let selected = temp.path().join("export");
+    let moved = temp.path().join("original");
+    let replacement = temp.path().join("replacement");
+    for folder in [&selected, &replacement] {
+        install::export_merged(&base, folder, SilentProgress).unwrap();
+    }
+    let pkg = temp.path().join("update.pkg");
+    fs::write(&pkg, crate::common::update("01.12", "base.txt", b"PATCH")).unwrap();
+
+    let mut app = OrbisApp::default();
+    app.open_game(selected.clone());
+    finish(&mut app);
+    click(&mut app, "Installation status…");
+    finish(&mut app);
+    let target = opened_game(&app).target.clone();
+    let swap = || {
+        fs::rename(&selected, &moved).unwrap();
+        fs::rename(&replacement, &selected).unwrap();
+    };
+    let restore = || {
+        fs::rename(&selected, &replacement).unwrap();
+        fs::rename(&moved, &selected).unwrap();
+    };
+
+    swap();
+    app.open_package(pkg.clone(), UpdateBase::Game(target.clone()));
+    finish(&mut app);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .details
+            .contains("folder changed")
+    );
+    assert!(app.update_target.preview().is_none());
+
+    restore();
+    app.open_package(pkg.clone(), UpdateBase::Game(target.clone()));
+    finish(&mut app);
+    assert!(app.update_target.preview().is_some());
+    swap();
+    click(&mut app, "Install update");
+    finish(&mut app);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .details
+            .contains("folder changed")
+    );
+    assert!(!temp.path().join("export-UPDATE").exists());
+    assert!(!temp.path().join(".export.orbis-install").exists());
+
+    restore();
+    app.open_package(pkg, UpdateBase::Game(target));
+    finish(&mut app);
+    click(&mut app, "Install update");
+    finish(&mut app);
+    assert_eq!(app.notice.as_ref().unwrap().title, "Update installed");
+    click(&mut app, "Done");
+    finish(&mut app);
+    assert_eq!(
+        opened_game(&app)
+            .status
+            .as_ref()
+            .unwrap()
+            .active_version
+            .as_deref(),
+        Some("01.12")
+    );
+    click(&mut app, "Back");
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert_eq!(
+        app.notice.as_ref().unwrap().title,
+        "Export complete and verified"
+    );
+}
+
+#[test]
+fn syncing_a_different_inventory_into_an_open_export_requires_refresh() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let selected = temp.path().join("export");
+    let replacement = temp.path().join("replacement");
+    install::export_merged(&base, &selected, SilentProgress).unwrap();
+    let mut app = OrbisApp::default();
+    app.open_game(selected.clone());
+    finish(&mut app);
+
+    fs::write(base.join("base.txt"), b"another copy").unwrap();
+    install::export_merged(&base, &replacement, SilentProgress).unwrap();
+    for file in ["base.txt", ".orbis-export.json"] {
+        fs::copy(replacement.join(file), selected.join(file)).unwrap();
+    }
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .details
+            .contains("inventory changed")
+    );
+    click(&mut app, "Done");
     click(&mut app, "Refresh");
     finish(&mut app);
     click(&mut app, "Verify files");
@@ -590,7 +734,7 @@ fn extracted_game_can_preview_retry_and_install_an_update() {
     bytes[0x1a00..0x1a00 + sfo.len()].copy_from_slice(&sfo);
     bytes[0x47..0x50].copy_from_slice(b"CUSA12345");
     fs::write(&wrong, bytes).unwrap();
-    app.open_package(wrong, UpdateBase::Game(base.clone()));
+    app.open_package(wrong, UpdateBase::Game(GameTarget::open(base.clone())));
     finish(&mut app);
     assert!(
         app.notice
@@ -657,7 +801,7 @@ fn replacing_a_pkg_in_the_same_game_rechecks_the_selected_install_mode() {
     )
     .unwrap();
     let mut app = OrbisApp::default();
-    app.open_package(first, UpdateBase::Game(base.clone()));
+    app.open_package(first, UpdateBase::Game(GameTarget::open(base.clone())));
     finish(&mut app);
     click(&mut app, "Merge into game folder");
     finish(&mut app);
@@ -666,7 +810,10 @@ fn replacing_a_pkg_in_the_same_game_rechecks_the_selected_install_mode() {
         InstallMode::Merge
     );
 
-    app.open_package(replacement.clone(), UpdateBase::Game(base.clone()));
+    app.open_package(
+        replacement.clone(),
+        UpdateBase::Game(GameTarget::open(base.clone())),
+    );
     assert!(app.update_target.preview().is_none());
     finish(&mut app);
     let plan = app.update_target.preview().unwrap();
@@ -798,7 +945,7 @@ fn incompatible_packages_with_locked_entries_offer_a_replacement_without_a_passc
     ] {
         let path = temp.path().join(file);
         fs::write(&path, bytes).unwrap();
-        app.open_package(path, UpdateBase::Game(base.clone()));
+        app.open_package(path, UpdateBase::Game(GameTarget::open(base.clone())));
         finish(&mut app);
         assert_rejected_locked_update(&mut app, reason);
     }
@@ -935,7 +1082,7 @@ fn locked_updates_for_another_edition_are_rejected_before_requesting_a_passcode(
     ] {
         let path = temp.path().join("locked.pkg");
         fs::write(&path, features::passcoded_pkg_with_entry(2, entry)).unwrap();
-        app.open_package(path, UpdateBase::Game(base.clone()));
+        app.open_package(path, UpdateBase::Game(GameTarget::open(base.clone())));
         finish(&mut app);
         assert_rejected_locked_update(&mut app, "does not match");
     }
@@ -1007,7 +1154,10 @@ fn locked_updates_check_the_active_version_in_either_open_order() {
         .unwrap();
         let reason = format!("01.12 is not newer than installed {installed}");
         let mut app = OrbisApp::default();
-        app.open_package(path.clone(), UpdateBase::Game(base.clone()));
+        app.open_package(
+            path.clone(),
+            UpdateBase::Game(GameTarget::open(base.clone())),
+        );
         finish(&mut app);
         assert_rejected_locked_update(&mut app, &reason);
         app.open(path);
@@ -1075,7 +1225,7 @@ fn switching_install_modes_rechecks_a_locked_update_in_both_open_orders() {
     for entry in [EntryId::ParamSfo, EntryId::PfsImageKey] {
         fs::write(&path, features::passcoded_pkg_with_entry(2, entry)).unwrap();
         for selection in [
-            UpdateBase::Game(base.clone()),
+            UpdateBase::Game(GameTarget::open(base.clone())),
             UpdateBase::Pick(Some(base.clone())),
         ] {
             let mut app = OrbisApp::default();
@@ -1112,7 +1262,7 @@ fn target_warnings_show_the_field_that_failed_validation() {
     let path = temp.path().join("locked.pkg");
     fs::write(&path, features::passcoded_pkg(2)).unwrap();
     let mut app = OrbisApp::default();
-    app.open_package(path, UpdateBase::Game(base));
+    app.open_package(path, UpdateBase::Game(GameTarget::open(base)));
     finish(&mut app);
     assert_rejected_locked_update(&mut app, "APP_VER must use NN.NN");
 }
@@ -1128,7 +1278,7 @@ fn a_locked_update_version_is_checked_after_the_passcode_reveals_it() {
     let path = temp.path().join("locked-sfo.pkg");
     fs::write(&path, features::passcoded_pkg(2)).unwrap();
     let mut app = OrbisApp::default();
-    app.open_package(path, UpdateBase::Game(base));
+    app.open_package(path, UpdateBase::Game(GameTarget::open(base)));
     finish(&mut app);
     app.passcode_input = String::from_utf8(features::PASSCODE.to_vec())
         .unwrap()
@@ -1153,7 +1303,10 @@ fn update_with_locked_metadata_requires_a_passcode_even_with_readable_sfo() {
     let bytes = features::passcoded_pkg_with_entry(2, orbis_pkg::entry::EntryId::PfsImageKey);
     fs::write(&path, bytes).unwrap();
     let mut app = OrbisApp::default();
-    app.open_package(path.clone(), UpdateBase::Game(base.clone()));
+    app.open_package(
+        path.clone(),
+        UpdateBase::Game(GameTarget::open(base.clone())),
+    );
     finish(&mut app);
     let info = app.package.as_ref().unwrap();
     assert!(info.update.readiness.has_update_metadata());
@@ -1185,7 +1338,7 @@ fn update_with_locked_metadata_requires_a_passcode_even_with_readable_sfo() {
                 source: PackageSource::new(path.clone(), None),
                 id: app.package.as_ref().unwrap().content_id,
             },
-            base: base.clone(),
+            base: GameTarget::open(base.clone()),
             mode: InstallMode::Separate,
         },
         &orbis_cli::SilentProgress,
@@ -1213,7 +1366,7 @@ fn contextual_update_accepts_a_passcode_and_rereads_the_game_on_back() {
     let path = temp.path().join("locked.pkg");
     fs::write(&path, features::passcoded_pkg(2)).unwrap();
     let mut app = OrbisApp::default();
-    app.open_package(path, UpdateBase::Game(base.clone()));
+    app.open_package(path, UpdateBase::Game(GameTarget::open(base.clone())));
     finish(&mut app);
     assert!(app.update_target.preview().is_none() && app.action == Action::Update);
     assert!(matches!(
@@ -1272,7 +1425,10 @@ fn update_checks_reject_a_merged_game_from_another_edition() {
     ] {
         fs::write(&path, bytes).unwrap();
         let mut app = OrbisApp::default();
-        app.open_package(path.clone(), UpdateBase::Game(base.clone()));
+        app.open_package(
+            path.clone(),
+            UpdateBase::Game(GameTarget::open(base.clone())),
+        );
         finish(&mut app);
         assert!(
             app.folder.is_none(),
@@ -1304,7 +1460,7 @@ fn done_after_a_separate_install_rechecks_the_confirmed_edition() {
     let path = temp.path().join("update.pkg");
     fs::write(&path, crate::common::update("01.12", "next.txt", b"NEXT")).unwrap();
     let mut app = OrbisApp::default();
-    app.open_package(path, UpdateBase::Game(base));
+    app.open_package(path, UpdateBase::Game(GameTarget::open(base)));
     finish(&mut app);
     click(&mut app, "Install update");
     finish(&mut app);
@@ -1349,7 +1505,7 @@ fn redirecting_a_link_after_install_keeps_refresh_and_restore_on_the_installed_g
         let path = temp.path().join("update.pkg");
         fs::write(&path, common::update("01.12", "new.txt", b"SELECTED")).unwrap();
         let mut app = OrbisApp::default();
-        app.open_package(path, UpdateBase::Game(link.clone()));
+        app.open_package(path, UpdateBase::Game(GameTarget::open(link.clone())));
         finish(&mut app);
         if mode == InstallMode::Merge {
             click(&mut app, "Merge into game folder");
@@ -1413,7 +1569,7 @@ fn package_recovery_rechecks_the_edition_after_the_game_folder_is_replaced() {
         let path = temp.path().join("next.pkg");
         fs::write(&path, crate::common::update("01.12", "new.txt", b"NEXT")).unwrap();
         let mut app = OrbisApp::default();
-        app.open_package(path, UpdateBase::Game(base.clone()));
+        app.open_package(path, UpdateBase::Game(GameTarget::open(base.clone())));
         finish(&mut app);
         fs::rename(&live, temp.path().join("original")).unwrap();
         fs::rename(&replacement, &live).unwrap();
@@ -1498,7 +1654,10 @@ fn back_from_a_merged_target_waits_for_an_explicit_update_check() {
     install::install_with_mode(&active, &base, InstallMode::Merge, SilentProgress).unwrap();
     let path = dir.path().join("next.pkg");
     fs::write(&path, common::update("01.12", "new.txt", b"NEXT")).unwrap();
-    app.open_package(path.clone(), UpdateBase::Game(base.clone()));
+    app.open_package(
+        path.clone(),
+        UpdateBase::Game(GameTarget::open(base.clone())),
+    );
     finish(&mut app);
     click(&mut app, "Back");
     assert!(app.folder.is_none() && app.job.is_none() && app.update_target.preview().is_none());

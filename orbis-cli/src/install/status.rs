@@ -1,6 +1,6 @@
 //! Inspect installations and bind recovery actions to the game selected for an update.
 use super::{
-    Result, SeparateRollback,
+    InstallPlan, OpenedExport, Result, SeparateRollback,
     rollback::VerifiedUpdate,
     storage::{self, Layout, Manifest, RollbackTarget},
 };
@@ -8,7 +8,10 @@ use crate::ExtractProgress;
 use fs2::FileExt;
 use orbis_pkg::header::ContentId;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Debug, Serialize)]
 pub struct InstallationStatus {
@@ -38,48 +41,106 @@ impl Drop for ReadLock {
 pub struct GameTarget {
     pub path: PathBuf,
     update: Option<ContentId>,
+    export: Option<Arc<OpenedExport>>,
 }
 
 impl GameTarget {
-    /// The PKG identity that later status and recovery actions must still match.
-    pub fn update_content_id(&self) -> Option<&ContentId> {
-        self.update.as_ref()
-    }
-
     pub fn open(path: PathBuf) -> Self {
-        Self { path, update: None }
+        Self {
+            path,
+            update: None,
+            export: None,
+        }
     }
 
-    /// Pins the resolved game folder for the update and its later status or recovery actions.
+    pub fn from_export(export: OpenedExport) -> Self {
+        Self {
+            path: export.path().to_owned(),
+            update: None,
+            export: Some(Arc::new(export)),
+        }
+    }
+
+    pub fn opened_export(&self) -> Option<&OpenedExport> {
+        self.export.as_deref()
+    }
+
     pub fn for_update(path: &Path, id: ContentId) -> Result<Self> {
-        Ok(Self {
-            path: std::fs::canonicalize(path)?,
-            update: Some(id),
-        })
+        Self::open(path.to_owned()).with_update(id)
+    }
+
+    /// Resolve the destination once while retaining the export selected in the desktop app.
+    pub fn with_update(mut self, id: ContentId) -> Result<Self> {
+        self.path = self.path.canonicalize()?;
+        self.update = Some(id);
+        self.validate_selection()?;
+        Ok(self)
+    }
+
+    /// Check that the path still refers to the export selected for this operation.
+    pub fn validate_selection(&self) -> Result<()> {
+        if let Some(export) = self.opened_export() {
+            let dir = cap_std::fs::Dir::open_ambient_dir(&self.path, cap_std::ambient_authority())?;
+            export.check_installation_folder(&dir)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_layout(&self, layout: &Layout) -> Result<()> {
+        if let Some(export) = self.opened_export() {
+            export.check_installation_folder(&layout.base_dir()?)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the confirmed plan to this target, with the selected export checked under the lock.
+    pub fn apply_update<R: AsRef<[u8]> + Sync>(
+        &self,
+        pkg: &orbis_pkg::Pkg<R>,
+        preview: &InstallPlan,
+        progress: impl ExtractProgress,
+    ) -> Result<InstallPlan> {
+        if self
+            .update
+            .is_some_and(|id| &id != pkg.header().content_id())
+        {
+            return Err(super::InstallError::UpdateIdentityMismatch);
+        }
+        super::run_install(pkg, self, preview.mode, Some(preview), progress)
     }
 
     pub fn merged_status(
         &self,
         progress: &impl ExtractProgress,
     ) -> Result<Option<InstallationStatus>> {
-        super::merge::status(&self.path, self.update.as_ref(), progress)
+        let status = super::merge::status(&self.path, self.update.as_ref(), progress)?;
+        if status.is_some() {
+            self.validate_selection()?;
+        }
+        Ok(status)
     }
 
     pub fn status_with_rollback(
         &self,
         progress: &impl ExtractProgress,
     ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
-        scan(&self.path, self.update.as_ref(), progress, true)
+        self.validate_selection()?;
+        let result = scan(&self.path, self.update.as_ref(), progress, true)?;
+        self.validate_selection()?;
+        Ok(result)
     }
 
     // A PKG can only lead here through an existing merge. Never create state
     // in a replacement folder while trying to restore the selected edition.
     fn lock_for_recovery(&self) -> Result<Layout> {
-        if self.update.is_some() {
+        self.validate_selection()?;
+        let layout = if self.update.is_some() {
             Layout::open_locked_existing(&self.path)
         } else {
             Layout::open_for_write(&self.path)
-        }
+        }?;
+        self.check_layout(&layout)?;
+        Ok(layout)
     }
 
     pub fn restore_merged(&self, progress: &impl ExtractProgress) -> Result<()> {

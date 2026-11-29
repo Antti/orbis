@@ -1,6 +1,5 @@
 use super::{storage::RollbackTarget, *};
 use crate::fs_output::directory_identity;
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct VerifiedUpdate {
@@ -11,11 +10,10 @@ pub(super) struct VerifiedUpdate {
 impl VerifiedUpdate {
     pub(super) fn from_manifest(manifest: Manifest) -> Result<Self> {
         // The manifest includes the game identity and ordered paths, sizes and file hashes.
-        let mut hash = Sha256::new();
-        serde_json::to_writer(&mut hash, &manifest)?;
+        let fingerprint = crate::inventory::fingerprint(&manifest)?;
         Ok(Self {
             version: manifest.app_version,
-            fingerprint: hash.finalize().into(),
+            fingerprint,
         })
     }
 }

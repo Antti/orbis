@@ -33,6 +33,62 @@ fn no_staging(parent: &Path) {
 }
 
 #[test]
+fn malformed_export_json_preserves_the_parse_error_for_verification_and_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    fs::write(output.join(super::super::directory::MANIFEST), b"{").unwrap();
+    for error in [
+        install::verify_directory(&output, SilentProgress).unwrap_err(),
+        resume_export(&base, &output, SilentProgress).unwrap_err(),
+    ] {
+        assert!(matches!(error, install::InstallError::State { source } if source.is_eof()));
+    }
+}
+
+#[test]
+fn a_changed_export_inventory_stops_a_staged_update_before_activation() {
+    struct ReplaceInventory(PathBuf);
+    impl ExtractProgress for ReplaceInventory {
+        fn phase(&self, phase: &str) {
+            if phase == "Activating update" {
+                let mut manifest: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&self.0).unwrap()).unwrap();
+                manifest["directories"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("extra".into());
+                fs::write(&self.0, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    let pkg = Pkg::new(update("01.09", "base.txt", b"PATCH")).unwrap();
+    let target =
+        install::GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap())
+            .with_update(*pkg.header().content_id())
+            .unwrap();
+    let plan = install::plan(&pkg, &output).unwrap();
+
+    let error = target
+        .apply_update(
+            &pkg,
+            &plan,
+            ReplaceInventory(output.join(super::super::directory::MANIFEST)),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("inventory changed"));
+    assert!(!temp.path().join("export-UPDATE").exists());
+    assert!(!temp.path().join(".export.orbis-install/staging").exists());
+    assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"BASE");
+}
+
+#[test]
 fn new_destination_shortfall_skips_update_and_source_hashing() {
     struct NoHashing;
     impl ExtractProgress for NoHashing {

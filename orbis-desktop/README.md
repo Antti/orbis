@@ -61,9 +61,11 @@ flagged before extraction. macOS installer `.pkg` files cannot be read by Orbis.
   to check the copy. The result shows the file count and paths that are missing,
   changed, unexpected, or of the wrong type. An unfinished export is labeled
   **Incomplete** even if all its current files match. If you switch drives or
-  replace the folder, click **Refresh** to select the new copy.
+  replace the inventory in the same folder, click **Refresh** on the exported
+  game screen to select the new copy. Resuming the same export works in place.
   For a base-only export, **Installation status…** shows its active separate
-  update and rollback options. **Back** returns to export verification.
+  update and rollback options. You can still check status and roll back if the
+  export manifest is damaged. **Back** returns to export verification.
 - **Cancel:** stops cooperatively between work chunks. Completed extraction files
   remain. Closing during work offers to cancel and waits for cleanup before exit.
 - **Show in folder:** opens the output directory after extraction or installation.

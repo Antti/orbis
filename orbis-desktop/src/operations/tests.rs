@@ -403,17 +403,11 @@ fn opening_an_export_reads_only_the_manifest_and_verification_detects_its_replac
     let output = temp.path().join("export");
     install::export_merged(&base, &output, SilentProgress).unwrap();
     let progress = ChangeManifest(output.join(".orbis-export.json"));
-    let opened = run(
-        Operation::CheckGame {
-            target: install::GameTarget::open(output.clone()),
-        },
-        &progress,
-    )
-    .unwrap();
+    let opened = run(Operation::OpenFolder(output.clone()), &progress).unwrap();
     let Outcome::ExportOpened(info) = opened else {
         panic!("expected an export")
     };
-    assert!(info.complete);
+    assert!(info.summary().unwrap().complete);
     let error = run(Operation::VerifyExport(info), &progress).unwrap_err();
     assert!(error.details.contains("export manifest changed"));
 }
@@ -598,7 +592,7 @@ fn previews_and_installs_updates_without_changing_the_base() {
     let Outcome::Preview(preview) = run(
         Operation::PreviewUpdate {
             package: readable_update(&path),
-            base: base.clone(),
+            base: install::GameTarget::open(base.clone()),
             mode: install::InstallMode::Separate,
         },
         &SilentProgress,
@@ -611,7 +605,7 @@ fn previews_and_installs_updates_without_changing_the_base() {
     let result = run(
         Operation::InstallUpdate {
             source: source(&path),
-            base: base.clone(),
+            base: install::GameTarget::open(base.clone()),
             preview: Box::new(preview),
         },
         &SilentProgress,
@@ -642,7 +636,7 @@ fn refuses_a_changed_update_after_preview() {
         let failure = run(
             Operation::InstallUpdate {
                 source: source(&path),
-                base: base.clone(),
+                base: install::GameTarget::open(base.clone()),
                 preview: Box::new(preview),
             },
             &SilentProgress,
@@ -702,7 +696,7 @@ fn confirmed_install_scans_once_while_holding_the_write_lock() {
         run(
             Operation::InstallUpdate {
                 source: source(&path),
-                base,
+                base: install::GameTarget::open(base),
                 preview: Box::new(preview),
             },
             &progress,
@@ -895,7 +889,7 @@ fn merge_preview_install_and_restore_work_without_the_original_package() {
     let Outcome::Preview(preview) = run(
         Operation::PreviewUpdate {
             package: readable_update(&path),
-            base: base.clone(),
+            base: install::GameTarget::open(base.clone()),
             mode: install::InstallMode::Merge,
         },
         &SilentProgress,
@@ -908,7 +902,7 @@ fn merge_preview_install_and_restore_work_without_the_original_package() {
     let Outcome::UpdateInstalled { target, .. } = run(
         Operation::InstallUpdate {
             source: source(&path),
-            base: base.clone(),
+            base: install::GameTarget::open(base.clone()),
             preview: Box::new(preview),
         },
         &SilentProgress,
@@ -976,7 +970,7 @@ fn checking_an_existing_merge_needs_no_package_and_offers_recovery() {
                 source: source(&path),
                 id: *pkg.header().content_id(),
             },
-            base: base.clone(),
+            base: install::GameTarget::open(base.clone()),
             mode: install::InstallMode::Separate,
         },
         &SilentProgress,

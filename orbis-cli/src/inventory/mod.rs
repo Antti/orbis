@@ -40,6 +40,13 @@ fn invalid(message: impl Into<String>) -> InventoryError {
     }
 }
 
+/// A stable digest of the serialized records without allocating another copy.
+pub(crate) fn fingerprint(value: &impl serde::Serialize) -> serde_json::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, value)?;
+    Ok(hash.finalize().into())
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileRecord {

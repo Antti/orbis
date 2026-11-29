@@ -1,5 +1,5 @@
 //! Portable export inventories. These hashes detect changes, not authenticity.
-use super::{GameTarget, InstallationStatus, Result, SeparateRollback, invalid, storage};
+use super::{InstallError, Result, invalid, storage};
 use crate::ExtractProgress;
 use crate::fs_output::directory_identity;
 use crate::inventory::FileRecord;
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub(super) const MANIFEST: &str = ".orbis-export.json";
@@ -37,23 +38,40 @@ pub struct DirectoryReport {
     pub issues: Vec<DirectoryIssue>,
 }
 
-/// The export selected for a later read-only check. No open handle keeps the drive busy.
+/// The selected copy, including its directory identity when the manifest is damaged.
 #[derive(Debug, Clone)]
 pub struct OpenedExport {
     path: PathBuf,
     identity: (u64, u64),
-    content_id: String,
+    summary: std::result::Result<ExportSummary, Arc<InstallError>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportSummary {
     pub title_id: String,
     base_version: String,
     update_version: Option<String>,
     pub complete: bool,
+    fingerprint: [u8; 32],
 }
 
-impl OpenedExport {
-    pub fn path(&self) -> &Path {
-        &self.path
+impl ExportManifest {
+    fn inventory_fingerprint(&self) -> Result<[u8; 32]> {
+        // Resume rewrites only the completion flag. All inventory fields stay bound.
+        crate::inventory::fingerprint(&(
+            self.schema_version,
+            &self.title_id,
+            &self.content_id,
+            &self.base_version,
+            &self.update_version,
+            &self.directories,
+            &self.files,
+        ))
+        .map_err(Into::into)
     }
+}
 
+impl ExportSummary {
     pub fn version(&self) -> &str {
         self.update_version.as_deref().unwrap_or(&self.base_version)
     }
@@ -62,79 +80,82 @@ impl OpenedExport {
         self.update_version.is_none()
     }
 
-    fn open_selected(&self, path: &Path) -> Result<Dir> {
-        let dir = Dir::open_ambient_dir(path, ambient_authority())?;
-        if directory_identity(&dir)? != self.identity {
+    fn check(&self, manifest: &ExportManifest) -> Result<()> {
+        if manifest.inventory_fingerprint()? != self.fingerprint {
             return Err(invalid(
-                "The export folder changed. Refresh the folder before continuing.",
+                "The export inventory changed. Use Refresh on the Exported game screen to select the current copy.",
             ));
         }
-        Ok(dir)
+        Ok(())
+    }
+}
+
+impl OpenedExport {
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
-    fn selected_manifest(&self, dir: &Dir) -> Result<ExportManifest> {
-        let manifest = read_manifest(dir)?;
-        if manifest.content_id != self.content_id
-            || manifest.title_id != self.title_id
-            || manifest.base_version != self.base_version
-            || manifest.update_version != self.update_version
-        {
+    pub fn summary(&self) -> std::result::Result<&ExportSummary, &InstallError> {
+        self.summary.as_ref().map_err(Arc::as_ref)
+    }
+
+    fn check_identity(&self, dir: &Dir) -> Result<()> {
+        if directory_identity(dir)? != self.identity {
             return Err(invalid(
-                "The selected export changed. Refresh the folder before continuing.",
+                "The export folder changed. Use Refresh on the Exported game screen to select the current copy.",
             ));
         }
-        Ok(manifest)
+        Ok(())
     }
 
-    /// Inspect installation state adjacent to the selected export, including a separate update.
-    pub fn installation_status(
-        &self,
-        progress: &impl ExtractProgress,
-    ) -> Result<(GameTarget, InstallationStatus, Option<SeparateRollback>)> {
-        let target = GameTarget::open(self.path.canonicalize()?);
-        let dir = self.open_selected(&target.path)?;
-        let manifest = self.selected_manifest(&dir)?;
-        let (status, rollback) = target.status_with_rollback(progress)?;
-        check_destination(&self.path, &dir, &manifest)?;
-        Ok((target, status, rollback))
+    pub(super) fn check_installation_folder(&self, dir: &Dir) -> Result<()> {
+        self.check_identity(dir)?;
+        // Installation state and rollback are independent of a damaged export manifest.
+        if let Ok(summary) = self.summary() {
+            summary.check(&read_manifest(dir)?)?;
+        }
+        Ok(())
     }
 
     pub fn verify(&mut self, progress: impl ExtractProgress) -> Result<DirectoryReport> {
-        let dir = self.open_selected(&self.path)?;
-        let manifest = self.selected_manifest(&dir)?;
+        let dir = Dir::open_ambient_dir(&self.path, ambient_authority())?;
+        self.check_identity(&dir)?;
+        let manifest = read_manifest(&dir)?;
+        let summary = self
+            .summary
+            .as_mut()
+            .map_err(|_| invalid("Use Refresh to reopen the repaired export manifest."))?;
+        summary.check(&manifest)?;
         let report = verify_at_path(&self.path, &dir, &manifest, &progress)?;
-        self.complete = report.complete;
+        summary.complete = report.complete;
         Ok(report)
     }
 }
 
-/// Returns None for a folder without an export manifest. A present but unreadable
-/// manifest is an error so that a damaged export is still distinguished from a base game.
+/// A present manifest identifies an export even if its inventory cannot be read.
 pub fn inspect_export(path: &Path) -> Result<Option<OpenedExport>> {
     let dir = Dir::open_ambient_dir(path, ambient_authority())?;
     if !storage::exists(&dir, MANIFEST)? {
         return Ok(None);
     }
-    let manifest = read_manifest(&dir)?;
+    let summary = read_manifest(&dir).and_then(|manifest| {
+        Ok(ExportSummary {
+            fingerprint: manifest.inventory_fingerprint()?,
+            title_id: manifest.title_id,
+            base_version: manifest.base_version,
+            update_version: manifest.update_version,
+            complete: manifest.complete,
+        })
+    });
     Ok(Some(OpenedExport {
         path: path.to_path_buf(),
         identity: directory_identity(&dir)?,
-        content_id: manifest.content_id,
-        title_id: manifest.title_id,
-        base_version: manifest.base_version,
-        update_version: manifest.update_version,
-        complete: manifest.complete,
+        summary: summary.map_err(Arc::new),
     }))
 }
 
 pub(super) fn read_manifest(dir: &Dir) -> Result<ExportManifest> {
-    let manifest: ExportManifest =
-        crate::inventory::read_json(dir, MANIFEST).map_err(|error| match error {
-            crate::inventory::InventoryError::Json { source } => {
-                invalid(format!("Invalid {MANIFEST}: {source}"))
-            }
-            other => other.into(),
-        })?;
+    let manifest: ExportManifest = storage::read_json(dir, MANIFEST)?;
     if manifest.schema_version != 1 {
         return Err(invalid("unsupported export manifest version"));
     }

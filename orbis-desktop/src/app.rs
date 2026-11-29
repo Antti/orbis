@@ -54,7 +54,7 @@ impl Notice {
 
 enum UpdateBase {
     Pick(Option<PathBuf>),
-    Game(PathBuf),
+    Game(GameTarget),
 }
 
 impl Default for UpdateBase {
@@ -67,7 +67,13 @@ impl UpdateBase {
     fn path(&self) -> Option<&PathBuf> {
         match self {
             Self::Pick(path) => path.as_ref(),
-            Self::Game(path) => Some(path),
+            Self::Game(target) => Some(&target.path),
+        }
+    }
+    fn target(&self) -> Option<GameTarget> {
+        match self {
+            Self::Pick(path) => path.clone().map(GameTarget::open),
+            Self::Game(target) => Some(target.clone()),
         }
     }
 }
@@ -130,7 +136,7 @@ impl OrbisApp {
         self.package = None;
         self.artwork = None;
         self.parent = None;
-        if !matches!((&self.base, &base), (UpdateBase::Game(old), UpdateBase::Game(new)) if old == new)
+        if !matches!((&self.base, &base), (UpdateBase::Game(old), UpdateBase::Game(new)) if old.path == new.path)
         {
             self.mode = InstallMode::Separate;
         }
