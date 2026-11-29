@@ -100,6 +100,11 @@ impl GameTarget {
         self.export.opened().map(Arc::as_ref)
     }
 
+    /// A directly opened path has no selected export or update identity to retain.
+    pub fn is_path_only(&self) -> bool {
+        self.update.is_none() && matches!(self.export, ExportSelection::Uninspected)
+    }
+
     /// Inspect a newly picked folder while preserving any earlier export selection.
     pub fn bind_export(mut self) -> Result<Self> {
         if self.opened_export().is_none() {
@@ -250,7 +255,8 @@ fn scan(
         return Ok((report, None));
     }
     let layout = Layout::inspect(&target.path)?;
-    let (base_dir, metadata) = layout.original_base()?;
+    let base_dir = layout.original_base_dir()?;
+    let metadata = storage::base_game_metadata(&base_dir)?;
     if let Some(id) = &target.update {
         super::compatibility::check_identity(id, &metadata.title_id, &metadata.content_id)?;
     }

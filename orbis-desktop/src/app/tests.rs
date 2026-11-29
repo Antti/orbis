@@ -622,6 +622,32 @@ fn refresh_retries_discovery_when_the_first_folder_open_fails() {
 }
 
 #[test]
+fn refresh_discovers_a_manifest_copied_after_opening_a_plain_game() {
+    use orbis_cli::{SilentProgress, install};
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::common::base_game(temp.path());
+    let copy = temp.path().join("copy");
+    install::export_merged(&base, &copy, SilentProgress).unwrap();
+    let manifest = copy.join(".orbis-export.json");
+    let pending = temp.path().join("pending-manifest");
+    fs::rename(&manifest, &pending).unwrap();
+
+    let mut app = OrbisApp::default();
+    app.open(copy.clone());
+    finish(&mut app);
+    assert_eq!(opened_game(&app).target.path, copy);
+    fs::rename(pending, manifest).unwrap();
+    click(&mut app, "Refresh");
+    finish(&mut app);
+    click(&mut app, "Verify files");
+    finish(&mut app);
+    assert_eq!(
+        app.notice.as_ref().unwrap().title,
+        "Export complete and verified"
+    );
+}
+
+#[test]
 fn refresh_rediscovers_an_export_after_its_drive_returns() {
     use orbis_cli::{SilentProgress, install};
     let temp = tempfile::tempdir().unwrap();

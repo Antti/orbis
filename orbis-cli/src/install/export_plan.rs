@@ -24,14 +24,19 @@ impl PreparedExport {
         progress: &impl ExtractProgress,
     ) -> Result<Self> {
         location.require_recovered()?;
-        let (base, metadata) = location.original_base()?;
+        let base = location.original_base_dir()?;
+        // An interrupted export can have a manifest before it has a PARAM.SFO.
+        let base_inventory = match selected {
+            Some(export) => Some((export.path().to_owned(), export.require_complete(&base)?)),
+            None => None,
+        };
+        let metadata = storage::base_game_metadata(&base)?;
         let update = location
             .open_active_manifest(&location.state()?)?
             .map(|(dir, manifest)| UpdateSource { dir, manifest });
         progress.phase("Planning merged export");
         let mut entries = BTreeMap::new();
-        let base_inventory = if let Some(selected) = selected {
-            let manifest = selected.require_complete(&base)?;
+        if let Some((_, manifest)) = &base_inventory {
             for (path, directory, bytes) in manifest
                 .directories
                 .iter()
@@ -48,11 +53,9 @@ impl PreparedExport {
                     },
                 );
             }
-            Some((selected.path().to_owned(), manifest))
         } else {
             scan(&base, Layer::Base, &mut entries, progress)?;
-            None
-        };
+        }
         if let Some(update) = &update {
             storage::validate_manifest_metadata(&update.dir, &update.manifest, &metadata)?;
             scan(&update.dir, Layer::Update, &mut entries, progress)?;

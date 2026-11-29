@@ -966,9 +966,16 @@ fn cancelled_resumable_export_keeps_manifest_and_can_continue() {
     let report = install::verify_directory(&out, SilentProgress).unwrap();
     assert!(!report.complete);
     assert!(!report.issues.is_empty());
+    assert!(!out.join("sce_sys/param.sfo").exists());
+    let copy = temp.path().join("copy");
+    let preview = || ExportPreview::new(&out, &copy, true, SilentProgress);
+    let error = preview().unwrap_err();
+    assert!(error.to_string().contains("Resume the export"), "{error}");
+    assert!(!copy.exists());
     resume_export(&base, &out, SilentProgress).unwrap();
     let report = install::verify_directory(&out, SilentProgress).unwrap();
     assert!(report.complete && report.issues.is_empty());
+    preview().unwrap();
 }
 
 #[test]

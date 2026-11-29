@@ -189,7 +189,11 @@ impl OrbisApp {
     pub(super) fn refresh_game(&mut self, target: GameTarget) {
         self.update_target = UpdateTargetState::Unchecked;
         self.set_game(target.clone(), None, None);
-        self.start(Operation::CheckGame { target });
+        self.start(if target.is_path_only() {
+            Operation::OpenFolder(target.path)
+        } else {
+            Operation::CheckGame { target }
+        });
     }
 
     pub(super) fn set_game(
