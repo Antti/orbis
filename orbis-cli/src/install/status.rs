@@ -61,7 +61,11 @@ impl ExportSelection {
         }
     }
 
-    fn require_complete(&self, open_dir: impl FnOnce() -> Result<Dir>) -> Result<()> {
+    fn require_complete(
+        &self,
+        open_dir: impl FnOnce() -> Result<Dir>,
+        progress: &impl ExtractProgress,
+    ) -> Result<()> {
         match self {
             Self::Uninspected => {}
             Self::NoManifest => {
@@ -72,7 +76,7 @@ impl ExportSelection {
                 }
             }
             Self::Opened(export) => {
-                export.require_complete(&open_dir()?)?;
+                export.require_complete(&open_dir()?, progress)?;
             }
         }
         Ok(())
@@ -106,9 +110,9 @@ impl GameTarget {
     }
 
     /// Inspect a newly picked folder while preserving any earlier export selection.
-    pub fn bind_export(mut self) -> Result<Self> {
+    pub fn bind_export(mut self, progress: &impl ExtractProgress) -> Result<Self> {
         if self.opened_export().is_none() {
-            self.export = match super::inspect_export(&self.path)? {
+            self.export = match super::inspect_export_with_progress(&self.path, progress)? {
                 Some(export) => ExportSelection::Opened(Arc::new(export)),
                 None => ExportSelection::NoManifest,
             };
@@ -117,40 +121,46 @@ impl GameTarget {
     }
 
     pub fn for_update(path: &Path, id: ContentId) -> Result<Self> {
-        Self::open(path.to_owned()).with_update(id)
+        Self::open(path.to_owned()).with_update(id, &crate::SilentProgress)
     }
 
     /// Resolve the destination once while retaining the export selected in the desktop app.
-    pub fn with_update(mut self, id: ContentId) -> Result<Self> {
+    pub fn with_update(mut self, id: ContentId, progress: &impl ExtractProgress) -> Result<Self> {
         self.path = self.path.canonicalize()?;
         self.update = Some(id);
         if let ExportSelection::Opened(export) = &mut self.export {
-            Arc::make_mut(export).bind_install_path(&self.path)?;
+            Arc::make_mut(export).bind_install_path(&self.path, progress)?;
         }
         Ok(self)
     }
 
     /// Check that the path still refers to the export selected for this operation.
-    pub fn validate_selection(&self) -> Result<()> {
-        self.selection_completion().map(|_| ())
+    fn validate_selection(&self, progress: &impl ExtractProgress) -> Result<()> {
+        self.selection_completion(progress).map(|_| ())
     }
 
-    fn selection_completion(&self) -> Result<Option<bool>> {
+    fn selection_completion(&self, progress: &impl ExtractProgress) -> Result<Option<bool>> {
         if let Some(export) = self.opened_export() {
             let dir = Dir::open_ambient_dir(&self.path, ambient_authority())?;
-            return export.installation_completion(&dir);
+            return export.installation_completion(&dir, progress);
         }
         Ok(None)
     }
 
     /// Installing or re-exporting needs a complete copy. Recovery can use an incomplete one.
-    pub fn validate_complete_export(&self) -> Result<()> {
-        self.export
-            .require_complete(|| Ok(Dir::open_ambient_dir(&self.path, ambient_authority())?))
+    pub fn validate_complete_export(&self, progress: &impl ExtractProgress) -> Result<()> {
+        self.export.require_complete(
+            || Ok(Dir::open_ambient_dir(&self.path, ambient_authority())?),
+            progress,
+        )
     }
 
-    pub(super) fn check_complete_export(&self, layout: &Layout) -> Result<()> {
-        self.export.require_complete(|| layout.base_dir())
+    pub(super) fn check_complete_export(
+        &self,
+        layout: &Layout,
+        progress: &impl ExtractProgress,
+    ) -> Result<()> {
+        self.export.require_complete(|| layout.base_dir(), progress)
     }
 
     /// Apply the confirmed plan to this target, with the selected export checked under the lock.
@@ -175,7 +185,7 @@ impl GameTarget {
     ) -> Result<Option<InstallationStatus>> {
         let status = super::merge::status(&self.path, self.update.as_ref(), progress)?;
         if status.is_some() {
-            self.validate_selection()?;
+            self.validate_selection(progress)?;
         }
         Ok(status)
     }
@@ -192,9 +202,9 @@ impl GameTarget {
         &mut self,
         progress: &impl ExtractProgress,
     ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
-        self.validate_selection()?;
+        self.validate_selection(progress)?;
         let result = scan(self, progress, true)?;
-        if let Some(complete) = self.selection_completion()?
+        if let Some(complete) = self.selection_completion(progress)?
             && let ExportSelection::Opened(export) = &mut self.export
         {
             Arc::make_mut(export).set_completion(complete);
@@ -204,21 +214,21 @@ impl GameTarget {
 
     // A PKG can only lead here through an existing merge. Never create state
     // in a replacement folder while trying to restore the selected edition.
-    fn lock_for_recovery(&self) -> Result<Layout> {
-        self.validate_selection()?;
+    fn lock_for_recovery(&self, progress: &impl ExtractProgress) -> Result<Layout> {
+        self.validate_selection(progress)?;
         let layout = if self.update.is_some() {
             Layout::open_locked_existing(&self.path)
         } else {
             Layout::open_for_write(&self.path)
         }?;
         if let Some(export) = self.opened_export() {
-            export.installation_completion(&layout.base_dir()?)?;
+            export.installation_completion(&layout.base_dir()?, progress)?;
         }
         Ok(layout)
     }
 
     pub fn restore_merged(&self, progress: &impl ExtractProgress) -> Result<()> {
-        let location = self.lock_for_recovery()?;
+        let location = self.lock_for_recovery(progress)?;
         location.require_recovered()?;
         if !super::merge::present(&location)? {
             return Err(super::invalid("this game has no merged update to restore"));
@@ -227,7 +237,7 @@ impl GameTarget {
     }
 
     pub fn recover(&self, progress: &impl ExtractProgress) -> Result<()> {
-        let location = self.lock_for_recovery()?;
+        let location = self.lock_for_recovery(progress)?;
         super::merge::recover(&location, self.update.as_ref(), progress)?;
         location.recover_transaction(progress)?;
         location.clean_uncommitted()

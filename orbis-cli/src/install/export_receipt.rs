@@ -1,4 +1,4 @@
-use super::super::directory::{self, DirectoryReport, ExportManifest};
+use super::super::directory::{DirectoryReport, ExportManifest, VerificationTarget};
 use super::*;
 
 /// A completed export, retaining its directory and the manifest built from the
@@ -32,19 +32,10 @@ impl ExportedDirectory {
     /// Check the displayed path and persisted manifest before and after hashing
     /// so a concurrent replacement cannot be reported as a verified export.
     pub fn verify(&self, progress: impl ExtractProgress) -> Result<DirectoryReport> {
-        self.check_destination()?;
-        let checked = directory::verify_open_directory(&self.dir, &self.manifest, &progress)?;
-        self.check_destination()?;
-        Ok(checked)
-    }
-
-    fn check_destination(&self) -> Result<()> {
-        let path = &self.report.destination;
-        if !std::fs::symlink_metadata(path)?.is_dir() {
-            return Err(invalid(
-                "export destination changed before verification completed",
-            ));
-        }
-        directory::check_destination(path, &self.dir, &self.manifest)
+        VerificationTarget::Published(&self.report.destination).verify(
+            &self.dir,
+            &self.manifest,
+            &progress,
+        )
     }
 }

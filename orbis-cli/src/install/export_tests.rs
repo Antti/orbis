@@ -47,6 +47,117 @@ fn malformed_export_json_preserves_the_parse_error_for_verification_and_resume()
     }
 }
 
+struct CancelManifestReadAfter {
+    after: &'static str,
+    armed: AtomicBool,
+    reading: AtomicBool,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl CancelManifestReadAfter {
+    fn new(after: &'static str) -> Self {
+        Self {
+            after,
+            armed: false.into(),
+            reading: false.into(),
+            bytes: 0.into(),
+        }
+    }
+}
+
+impl ExtractProgress for CancelManifestReadAfter {
+    fn phase(&self, name: &str) {
+        if name == self.after {
+            self.armed.store(true, Ordering::Relaxed);
+        }
+        self.reading.store(
+            name == "Reading export manifest" && self.armed.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn bytes_processed(&self, bytes: u64) {
+        if self.reading.load(Ordering::Relaxed) {
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) > 0
+    }
+}
+
+// Trailing JSON whitespace makes the manifest span multiple read chunks.
+fn pad_export_manifest(folder: &Path) -> u64 {
+    let manifest = folder.join(install::directory::MANIFEST);
+    let mut data = fs::read(&manifest).unwrap();
+    data.resize(256 * 1024, b' ');
+    fs::write(manifest, &data).unwrap();
+    data.len() as u64
+}
+
+#[test]
+fn cancellation_in_the_activation_manifest_preserves_the_update_and_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    let size = pad_export_manifest(&output);
+    install_update(&output, "base.txt", b"FIRST");
+    let second = Pkg::new(update("01.10", "base.txt", b"SECOND")).unwrap();
+    install::install(&second, &output, SilentProgress).unwrap();
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let third = Pkg::new(update("01.11", "base.txt", b"THIRD")).unwrap();
+    let plan = install::plan(&third, &output).unwrap();
+    let progress = CancelManifestReadAfter::new("Activating update");
+
+    let error = target.apply_update(&third, &plan, &progress).unwrap_err();
+    assert!(matches!(
+        error,
+        install::InstallError::Extract {
+            source: ExtractError::Cancelled
+        }
+    ));
+    assert!((1..size).contains(&progress.bytes.load(Ordering::Relaxed)));
+    let status = install::status(&output, SilentProgress).unwrap();
+    assert!(!status.pending_recovery && status.issues.is_empty());
+    assert_eq!(status.active_version.as_deref(), Some("01.10"));
+    assert_eq!(status.rollback_version.as_deref(), Some("01.09"));
+    let active_file = temp.path().join("export-UPDATE/base.txt");
+    assert_eq!(fs::read(&active_file).unwrap(), b"SECOND");
+    install::rollback(&output).unwrap();
+    assert_eq!(fs::read(active_file).unwrap(), b"FIRST");
+}
+
+#[test]
+fn cancellation_in_the_final_manifest_stops_every_export_verifier() {
+    fn check(
+        size: u64,
+        verify: impl FnOnce(&CancelManifestReadAfter) -> install::Result<install::DirectoryReport>,
+    ) {
+        let progress = CancelManifestReadAfter::new("Verifying exported files");
+        let error = verify(&progress).unwrap_err();
+        assert!(matches!(
+            error,
+            install::InstallError::Extract {
+                source: ExtractError::Cancelled
+            }
+        ));
+        assert!((1..size).contains(&progress.bytes.load(Ordering::Relaxed)));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    let receipt = export_for_verification(&base, &output, false, SilentProgress).unwrap();
+    let size = pad_export_manifest(&output);
+    let mut opened = install::inspect_export(&output).unwrap().unwrap();
+    check(size, |progress| {
+        install::verify_directory(&output, progress)
+    });
+    check(size, |progress| opened.verify(progress));
+    check(size, |progress| receipt.verify(progress));
+}
+
 #[test]
 fn a_changed_export_inventory_stops_a_staged_update_before_activation() {
     struct ReplaceInventory(PathBuf);
@@ -71,7 +182,7 @@ fn a_changed_export_inventory_stops_a_staged_update_before_activation() {
     let pkg = Pkg::new(update("01.09", "base.txt", b"PATCH")).unwrap();
     let target =
         install::GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap())
-            .with_update(*pkg.header().content_id())
+            .with_update(*pkg.header().content_id(), &SilentProgress)
             .unwrap();
     let plan = install::plan(&pkg, &output).unwrap();
 

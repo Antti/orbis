@@ -3,7 +3,7 @@ use super::{InstallError, Result, invalid, storage};
 use crate::fs_output::directory_identity;
 pub use crate::inventory::{DirectoryIssue, DirectoryIssueKind};
 use crate::inventory::{FileRecord, check_cancelled};
-use crate::{ExtractError, ExtractProgress, SilentProgress};
+use crate::{ExtractProgress, SilentProgress};
 use cap_std::{ambient_authority, fs::Dir};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -93,8 +93,8 @@ impl ExportSummary {
         self.update_version.is_none()
     }
 
-    fn check(&self, manifest: &ExportManifest) -> Result<()> {
-        if manifest.inventory_fingerprint(&SilentProgress)? != self.fingerprint {
+    fn check(&self, manifest: &ExportManifest, progress: &impl ExtractProgress) -> Result<()> {
+        if manifest.inventory_fingerprint(progress)? != self.fingerprint {
             return Err(invalid(
                 "The export inventory changed. Use Refresh on the Exported game screen to select the current copy.",
             ));
@@ -121,7 +121,11 @@ impl OpenedExport {
         Ok(())
     }
 
-    fn selected_manifest(&self, dir: &Dir) -> Result<ExportManifest> {
+    fn selected_manifest(
+        &self,
+        dir: &Dir,
+        progress: &impl ExtractProgress,
+    ) -> Result<ExportManifest> {
         self.check_identity(dir)?;
         let summary =
             self.summary
@@ -129,20 +133,30 @@ impl OpenedExport {
                 .map_err(|source| InstallError::UnreadableExportManifest {
                     source: Arc::clone(source),
                 })?;
-        let manifest =
-            read_manifest(dir).map_err(|source| InstallError::UnreadableExportManifest {
-                source: Arc::new(source),
-            })?;
-        summary.check(&manifest)?;
+        let manifest = read_manifest(dir, progress).map_err(|source| {
+            if source.is_cancelled() {
+                source
+            } else {
+                InstallError::UnreadableExportManifest {
+                    source: Arc::new(source),
+                }
+            }
+        })?;
+        summary.check(&manifest, progress)?;
         Ok(manifest)
     }
 
     // Recovery is also available for an export opened with an unreadable manifest.
-    pub(super) fn installation_completion(&self, dir: &Dir) -> Result<Option<bool>> {
+    pub(super) fn installation_completion(
+        &self,
+        dir: &Dir,
+        progress: &impl ExtractProgress,
+    ) -> Result<Option<bool>> {
         if self.summary.is_err() {
             self.check_identity(dir)?;
-            match read_manifest(dir) {
+            match read_manifest(dir, progress) {
                 Ok(_) => {}
+                Err(error) if error.is_cancelled() => return Err(error),
                 Err(InstallError::Io { source })
                     if source.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Ok(None),
@@ -151,18 +165,26 @@ impl OpenedExport {
                 "The export manifest changed. Use Refresh on the Exported game screen before checking installation status again.",
             ));
         }
-        Ok(Some(self.selected_manifest(dir)?.complete))
+        Ok(Some(self.selected_manifest(dir, progress)?.complete))
     }
 
-    pub(super) fn bind_install_path(&mut self, resolved: &Path) -> Result<()> {
+    pub(super) fn bind_install_path(
+        &mut self,
+        resolved: &Path,
+        progress: &impl ExtractProgress,
+    ) -> Result<()> {
         let dir = Dir::open_ambient_dir(resolved, ambient_authority())?;
-        self.installation_completion(&dir)?;
+        self.installation_completion(&dir, progress)?;
         resolved.clone_into(&mut self.path);
         Ok(())
     }
 
-    pub(super) fn require_complete(&self, dir: &Dir) -> Result<ExportManifest> {
-        let manifest = self.selected_manifest(dir)?;
+    pub(super) fn require_complete(
+        &self,
+        dir: &Dir,
+        progress: &impl ExtractProgress,
+    ) -> Result<ExportManifest> {
+        let manifest = self.selected_manifest(dir, progress)?;
         if !manifest.complete {
             return Err(invalid(
                 "The selected export is incomplete. Resume the export before using it as a base game.",
@@ -179,8 +201,8 @@ impl OpenedExport {
 
     pub fn verify(&mut self, progress: impl ExtractProgress) -> Result<DirectoryReport> {
         let dir = Dir::open_ambient_dir(&self.path, ambient_authority())?;
-        let manifest = self.selected_manifest(&dir)?;
-        let report = verify_at_path(&self.path, &dir, &manifest, &progress)?;
+        let manifest = self.selected_manifest(&dir, &progress)?;
+        let report = VerificationTarget::Selected(&self.path).verify(&dir, &manifest, &progress)?;
         self.set_completion(report.complete);
         Ok(report)
     }
@@ -203,8 +225,7 @@ pub fn inspect_export_with_progress(
         return Ok(None);
     }
     let identity = directory_identity(&dir)?;
-    progress.phase("Reading export manifest");
-    let summary = read_manifest_with_progress(&dir, progress).and_then(|manifest| {
+    let summary = read_manifest(&dir, progress).and_then(|manifest| {
         Ok(ExportSummary {
             fingerprint: manifest.inventory_fingerprint(progress)?,
             title_id: manifest.title_id,
@@ -213,30 +234,21 @@ pub fn inspect_export_with_progress(
             complete: manifest.complete,
         })
     });
-    if let Err(
-        error @ InstallError::Extract {
-            source: ExtractError::Cancelled,
-        },
-    ) = summary
-    {
-        return Err(error);
-    }
+    let summary = match summary {
+        Err(error) if error.is_cancelled() => return Err(error),
+        result => result.map_err(Arc::new),
+    };
     check_cancelled(progress)?;
     Ok(Some(OpenedExport {
         path: path.to_path_buf(),
         identity,
-        summary: summary.map_err(Arc::new),
+        summary,
     }))
 }
 
-pub(super) fn read_manifest(dir: &Dir) -> Result<ExportManifest> {
-    read_manifest_with_progress(dir, &SilentProgress)
-}
-
-fn read_manifest_with_progress(
-    dir: &Dir,
-    progress: &impl ExtractProgress,
-) -> Result<ExportManifest> {
+pub(super) fn read_manifest(dir: &Dir, progress: &impl ExtractProgress) -> Result<ExportManifest> {
+    progress.phase("Reading export manifest");
+    check_cancelled(progress)?;
     let manifest: ExportManifest =
         crate::inventory::read_json_with_progress(dir, MANIFEST, progress)?;
     if manifest.schema_version != 1 {
@@ -292,34 +304,60 @@ fn read_manifest_with_progress(
 /// not authenticated; retain a trusted copy externally when provenance matters.
 pub fn verify_directory(path: &Path, progress: impl ExtractProgress) -> Result<DirectoryReport> {
     let dir = Dir::open_ambient_dir(path, ambient_authority())?;
-    let manifest = read_manifest(&dir)?;
-    verify_at_path(path, &dir, &manifest, &progress)
+    let manifest = read_manifest(&dir, &progress)?;
+    VerificationTarget::Selected(path).verify(&dir, &manifest, &progress)
 }
 
-pub(super) fn verify_at_path(
-    path: &Path,
-    dir: &Dir,
-    manifest: &ExportManifest,
-    progress: &impl ExtractProgress,
-) -> Result<DirectoryReport> {
-    let report = verify_open_directory(dir, manifest, progress)?;
-    check_destination(path, dir, manifest)?;
-    Ok(report)
+pub(super) enum VerificationTarget<'a> {
+    /// The caller read the manifest from the selected directory.
+    Selected(&'a Path),
+    /// An export receipt holds the manifest and directory from publication.
+    Published(&'a Path),
 }
 
-pub(super) fn check_destination(path: &Path, dir: &Dir, manifest: &ExportManifest) -> Result<()> {
-    let current = Dir::open_ambient_dir(path, ambient_authority())?;
-    if directory_identity(&current)? != directory_identity(dir)? {
-        return Err(invalid(
-            "export destination changed before verification completed",
-        ));
+impl VerificationTarget<'_> {
+    pub(super) fn verify(
+        &self,
+        dir: &Dir,
+        manifest: &ExportManifest,
+        progress: &impl ExtractProgress,
+    ) -> Result<DirectoryReport> {
+        if matches!(self, Self::Published(_)) {
+            self.check_destination(dir, manifest, progress)?;
+        }
+        let report = verify_open_directory(dir, manifest, progress)?;
+        self.check_destination(dir, manifest, progress)?;
+        check_cancelled(progress)?;
+        Ok(report)
     }
-    if read_manifest(&current)? != *manifest {
-        return Err(invalid(
-            "export manifest changed before verification completed",
-        ));
+
+    fn check_destination(
+        &self,
+        dir: &Dir,
+        manifest: &ExportManifest,
+        progress: &impl ExtractProgress,
+    ) -> Result<()> {
+        let path = match self {
+            Self::Published(path) if !path.symlink_metadata()?.is_dir() => {
+                return Err(invalid(
+                    "export destination changed before verification completed",
+                ));
+            }
+            Self::Selected(path) | Self::Published(path) => path,
+        };
+        let current = Dir::open_ambient_dir(path, ambient_authority())?;
+        if directory_identity(&current)? != directory_identity(dir)? {
+            return Err(invalid(
+                "export destination changed before verification completed",
+            ));
+        }
+        if read_manifest(&current, progress)? != *manifest {
+            return Err(invalid(
+                "export manifest changed before verification completed",
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) fn verify_open_directory(

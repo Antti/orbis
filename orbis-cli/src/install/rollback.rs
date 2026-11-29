@@ -138,7 +138,7 @@ fn rollback_separate(
             ));
         }
         if let Some(export) = &expected.export {
-            export.installation_completion(&location.base_dir()?)?;
+            export.installation_completion(&location.base_dir()?, progress)?;
         }
     }
     if progress.is_cancelled() {

@@ -163,9 +163,9 @@ impl ExportPreview {
         resume: bool,
         progress: impl ExtractProgress,
     ) -> Result<Self> {
-        let base = base.bind_export()?;
+        let base = base.bind_export(&progress)?;
         let (estimate, manifest) = prepare_preview(&base, output, resume, true, &progress)?;
-        base.validate_complete_export()?;
+        base.validate_complete_export(&progress)?;
         Ok(Self {
             base,
             resume,
@@ -271,7 +271,7 @@ fn export_impl<P: ExtractProgress>(
     check_cancelled(&progress)?;
     // Validate the destination before creating the state directory/lock.
     let location = storage::Layout::open(&base.path)?;
-    base.check_complete_export(&location)?;
+    base.check_complete_export(&location, &progress)?;
     let destination = destination(&location, output, resume)?;
     let location = location.lock_for_write()?;
     let mut prepared = PreparedExport::new(
@@ -297,7 +297,7 @@ fn export_impl<P: ExtractProgress>(
                 "The game or destination changed after the preview. Check the export again.",
             ));
         }
-        base.validate_complete_export()?;
+        base.validate_complete_export(&progress)?;
         if resume {
             let (dir, manifest) = resume::run(&prepared, &destination, manifest, &progress)?;
             return Ok(ExportedDirectory::new(prepared.report, dir, manifest));

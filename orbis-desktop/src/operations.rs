@@ -359,7 +359,7 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
         Operation::InstallUpdate(preview) => {
             let UpdatePreview { source, base, plan } = *preview;
             let pkg = source.open_filesystem(Some((&base.path, plan.mode)), progress)?;
-            let target = base.with_update(*pkg.header().content_id())?;
+            let target = base.with_update(*pkg.header().content_id(), progress)?;
             let plan = target.apply_update(&pkg, &plan, progress)?;
             Ok(Outcome::UpdateInstalled {
                 target,
@@ -410,8 +410,8 @@ fn preview_update(
     progress: &impl ExtractProgress,
 ) -> Result<Outcome> {
     // A merged game can be recovered even if the selected package is no longer available.
-    let base = base.bind_export()?;
-    let target = base.clone().with_update(package.content_id())?;
+    let base = base.bind_export(progress)?;
+    let target = base.clone().with_update(package.content_id(), progress)?;
     match target.merged_status(progress) {
         Ok(Some(status)) => {
             return Ok(Outcome::GameStatus {
@@ -428,7 +428,7 @@ fn preview_update(
     }
 
     // An interrupted export may lack PARAM.SFO. Recheck after planning in case the folder changes.
-    target.validate_complete_export()?;
+    target.validate_complete_export(progress)?;
     let outcome = match package {
         UpdatePackage::Locked(update) => {
             Outcome::UpdateTarget(update.check_target(&target.path, mode))
@@ -439,7 +439,7 @@ fn preview_update(
             Outcome::Preview(Box::new(UpdatePreview { source, base, plan }))
         }
     };
-    target.validate_complete_export()?;
+    target.validate_complete_export(progress)?;
     Ok(outcome)
 }
 

@@ -86,6 +86,15 @@ pub enum InstallError {
     },
 }
 impl InstallError {
+    fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            Self::Extract {
+                source: ExtractError::Cancelled
+            }
+        )
+    }
+
     fn missing_update_key(slot: usize) -> Self {
         if slot < orbis_pkg::passcode::ENTRY_KEY_COUNT {
             Self::MissingUpdateKey { slot }
@@ -297,7 +306,7 @@ fn run_install<R: AsRef<[u8]> + Sync>(
     progress: impl ExtractProgress,
 ) -> Result<InstallPlan> {
     let layout = Layout::open(&target.path)?;
-    target.check_complete_export(&layout)?;
+    target.check_complete_export(&layout, &progress)?;
     if let Some(preview) = preview {
         preview.check_target(&layout, pkg.header().content_id())?;
     }
@@ -312,7 +321,7 @@ fn run_install<R: AsRef<[u8]> + Sync>(
         ));
     }
     plan.check_space()?;
-    target.check_complete_export(&layout)?;
+    target.check_complete_export(&layout, &progress)?;
     match mode {
         InstallMode::Separate => install_separate(pkg, layout, plan, target, progress),
         InstallMode::Merge => merge::install_planned(pkg, layout, plan, target, progress),
@@ -501,13 +510,8 @@ fn install_separate<R: AsRef<[u8]> + Sync>(
         storage::write_json(&stage, storage::MANIFEST, &manifest)?;
         storage::sync_dir(&stage)?;
         drop(stage);
-        if progress.is_cancelled() {
-            return Err(ExtractError::Cancelled.into());
-        }
-        // Do not interrupt the short activation sequence. Journal recovery is used
-        // if the process exits or an I/O operation fails during these renames.
         progress.phase("Activating update");
-        target.check_complete_export(&location)?;
+        target.check_complete_export(&location, &progress)?;
         location.activate(&progress)
     })();
     if let Err(error) = result {

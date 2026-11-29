@@ -354,15 +354,15 @@ fn refuses_unmanaged_modified_and_conflicting_updates() {
     assert!(plan(&package("01.02", "next"), &base).is_err());
 }
 
-struct CancelOnFiles(AtomicBool);
-impl ExtractProgress for CancelOnFiles {
+struct CancelOnPhase(&'static str, AtomicBool);
+impl ExtractProgress for CancelOnPhase {
     fn phase(&self, phase: &str) {
-        if phase == "Extracting filesystem" {
-            self.0.store(true, Ordering::Relaxed);
+        if phase == self.0 {
+            self.1.store(true, Ordering::Relaxed);
         }
     }
     fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.1.load(Ordering::Relaxed)
     }
 }
 #[test]
@@ -370,20 +370,17 @@ fn cancellation_and_corruption_preserve_active_update() {
     let tmp = tempfile::tempdir().unwrap();
     let base = base_game(tmp.path());
     install(&package("01.01", "old"), &base, SilentProgress).unwrap();
-    let error = install(
-        &package("01.02", "next"),
-        &base,
-        CancelOnFiles(AtomicBool::new(false)),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        InstallError::Extract {
-            source: ExtractError::Cancelled
-        }
-    ));
-    assert_eq!(version(&base), "01.01");
-    assert!(!manager(&base).join("staging").exists());
+    for phase in ["Extracting filesystem", "Activating update"] {
+        let error = install(
+            &package("01.02", "next"),
+            &base,
+            CancelOnPhase(phase, AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(error.is_cancelled());
+        assert_eq!(version(&base), "01.01");
+        assert!(!manager(&base).join("staging").exists());
+    }
 
     // A malformed PFSC data block is readable during planning but fails extraction.
     let compressed = pfsc(4096, 4096, 4, &[80, 90]).0;

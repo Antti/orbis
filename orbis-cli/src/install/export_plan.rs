@@ -27,7 +27,10 @@ impl PreparedExport {
         let base = location.original_base_dir()?;
         // An interrupted export can have a manifest before it has a PARAM.SFO.
         let base_inventory = match selected {
-            Some(export) => Some((export.path().to_owned(), export.require_complete(&base)?)),
+            Some(export) => Some((
+                export.path().to_owned(),
+                export.require_complete(&base, progress)?,
+            )),
             None => None,
         };
         let metadata = storage::base_game_metadata(&base)?;
@@ -175,8 +178,8 @@ impl PreparedExport {
         // inventory first, then reuse its hashes for the base files in the merged output.
         let mut verified_base = BTreeMap::new();
         if let Some((path, manifest)) = &self.base_inventory {
-            let report =
-                super::super::directory::verify_at_path(path, &self.base, manifest, progress)?;
+            let report = super::super::directory::VerificationTarget::Selected(path)
+                .verify(&self.base, manifest, progress)?;
             if let Some(issue) = report.issues.first() {
                 return Err(invalid(format!(
                     "Selected export: {} ({}). Choose Verify files for the full report.",

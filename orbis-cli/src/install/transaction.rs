@@ -17,8 +17,11 @@ struct Journal {
 }
 
 impl Layout {
-    fn journal(&self, operation: Operation) -> Result<State> {
+    fn journal(&self, operation: Operation, progress: &impl ExtractProgress) -> Result<State> {
         let before = self.state()?;
+        // Cancellation ends here for both install and rollback. Once journaled,
+        // the renames must finish or be recovered as a single transaction.
+        crate::inventory::check_cancelled(progress)?;
         write_json(
             self.manager()?,
             "journal.json",
@@ -62,7 +65,7 @@ impl Layout {
     }
     pub fn activate<P: ExtractProgress>(&self, progress: &P) -> Result<()> {
         let root = self.manager()?;
-        let before = self.journal(Operation::Install)?;
+        let before = self.journal(Operation::Install, progress)?;
         if exists(root, "previous")? {
             require_directory(root, "previous")?;
             root.rename("previous", root, "retired")?;
@@ -92,7 +95,7 @@ impl Layout {
     }
     pub fn rollback_transaction<P: ExtractProgress>(&self, progress: &P) -> Result<()> {
         let root = self.manager()?;
-        let before = self.journal(Operation::Rollback)?;
+        let before = self.journal(Operation::Rollback, progress)?;
         self.parent.rename(&self.active, root, "retired")?;
         self.sync_renames()?;
         checkpoint("retired")?;
