@@ -2,7 +2,7 @@
 use super::{InstallError, Result, invalid, storage};
 use crate::fs_output::directory_identity;
 pub use crate::inventory::{DirectoryIssue, DirectoryIssueKind};
-use crate::inventory::{FileRecord, check_cancelled};
+use crate::inventory::{FileRecord, JsonFile, check_cancelled};
 use crate::{ExtractProgress, SilentProgress};
 use cap_std::{ambient_authority, fs::Dir};
 use serde::{Deserialize, Serialize};
@@ -133,7 +133,7 @@ impl OpenedExport {
                 .map_err(|source| InstallError::UnreadableExportManifest {
                     source: Arc::clone(source),
                 })?;
-        let manifest = read_manifest(dir, progress).map_err(|source| {
+        let snapshot = ManifestSnapshot::read(dir, progress).map_err(|source| {
             if source.is_cancelled() {
                 source
             } else {
@@ -142,8 +142,10 @@ impl OpenedExport {
                 }
             }
         })?;
-        summary.check(&manifest, progress)?;
-        Ok(manifest)
+        summary.check(&snapshot.manifest, progress)?;
+        let current = Dir::open_ambient_dir(&self.path, ambient_authority())?;
+        self.check_identity(&current)?;
+        snapshot.confirm(&current)
     }
 
     // Recovery is also available for an export opened with an unreadable manifest.
@@ -154,7 +156,8 @@ impl OpenedExport {
     ) -> Result<Option<bool>> {
         if self.summary.is_err() {
             self.check_identity(dir)?;
-            match read_manifest(dir, progress) {
+            // Any readable inventory means the damaged selection is stale.
+            match ManifestSnapshot::read(dir, progress) {
                 Ok(_) => {}
                 Err(error) if error.is_cancelled() => return Err(error),
                 Err(InstallError::Io { source })
@@ -225,18 +228,20 @@ pub fn inspect_export_with_progress(
         return Ok(None);
     }
     let identity = directory_identity(&dir)?;
-    let summary = read_manifest(&dir, progress).and_then(|manifest| {
-        Ok(ExportSummary {
-            fingerprint: manifest.inventory_fingerprint(progress)?,
-            title_id: manifest.title_id,
-            base_version: manifest.base_version,
-            update_version: manifest.update_version,
-            complete: manifest.complete,
-        })
-    });
-    let summary = match summary {
+    let summary = match ManifestSnapshot::read(&dir, progress) {
+        Ok(snapshot) => {
+            let fingerprint = snapshot.manifest.inventory_fingerprint(progress)?;
+            let manifest = snapshot.confirm(&dir)?;
+            Ok(ExportSummary {
+                fingerprint,
+                title_id: manifest.title_id,
+                base_version: manifest.base_version,
+                update_version: manifest.update_version,
+                complete: manifest.complete,
+            })
+        }
         Err(error) if error.is_cancelled() => return Err(error),
-        result => result.map_err(Arc::new),
+        Err(error) => Err(Arc::new(error)),
     };
     check_cancelled(progress)?;
     Ok(Some(OpenedExport {
@@ -247,10 +252,37 @@ pub fn inspect_export_with_progress(
 }
 
 pub(super) fn read_manifest(dir: &Dir, progress: &impl ExtractProgress) -> Result<ExportManifest> {
-    progress.phase("Reading export manifest");
-    check_cancelled(progress)?;
-    let manifest: ExportManifest =
-        crate::inventory::read_json_with_progress(dir, MANIFEST, progress)?;
+    ManifestSnapshot::read(dir, progress)?.confirm(dir)
+}
+
+// The open handle pins the file whose bytes were parsed, even if a resume
+// publishes another manifest under the same name during validation.
+struct ManifestSnapshot {
+    manifest: ExportManifest,
+    file: JsonFile,
+}
+
+impl ManifestSnapshot {
+    fn read(dir: &Dir, progress: &impl ExtractProgress) -> Result<Self> {
+        progress.phase("Reading export manifest");
+        check_cancelled(progress)?;
+        let mut file = JsonFile::open(dir, MANIFEST)?;
+        let manifest = file.read(progress)?;
+        validate_manifest(&manifest, progress)?;
+        Ok(Self { manifest, file })
+    }
+
+    fn confirm(self, dir: &Dir) -> Result<ExportManifest> {
+        if !self.file.still_current(dir, MANIFEST)? {
+            return Err(invalid(
+                "The export manifest changed while it was being checked. Refresh the export and try again.",
+            ));
+        }
+        Ok(self.manifest)
+    }
+}
+
+fn validate_manifest(manifest: &ExportManifest, progress: &impl ExtractProgress) -> Result<()> {
     if manifest.schema_version != 1 {
         return Err(invalid("unsupported export manifest version"));
     }
@@ -297,7 +329,7 @@ pub(super) fn read_manifest(dir: &Dir, progress: &impl ExtractProgress) -> Resul
             return Err(invalid("invalid SHA-256 in export manifest"));
         }
     }
-    Ok(manifest)
+    Ok(())
 }
 
 /// Read-only verification against the export's manifest. A modified manifest is
@@ -337,6 +369,12 @@ impl VerificationTarget<'_> {
         manifest: &ExportManifest,
         progress: &impl ExtractProgress,
     ) -> Result<()> {
+        let snapshot = ManifestSnapshot::read(dir, progress)?;
+        if snapshot.manifest != *manifest {
+            return Err(invalid(
+                "export manifest changed before verification completed",
+            ));
+        }
         let path = match self {
             Self::Published(path) if !path.symlink_metadata()?.is_dir() => {
                 return Err(invalid(
@@ -351,11 +389,7 @@ impl VerificationTarget<'_> {
                 "export destination changed before verification completed",
             ));
         }
-        if read_manifest(&current, progress)? != *manifest {
-            return Err(invalid(
-                "export manifest changed before verification completed",
-            ));
-        }
+        snapshot.confirm(&current)?;
         Ok(())
     }
 }

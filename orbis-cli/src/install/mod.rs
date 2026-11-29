@@ -511,8 +511,7 @@ fn install_separate<R: AsRef<[u8]> + Sync>(
         storage::sync_dir(&stage)?;
         drop(stage);
         progress.phase("Activating update");
-        target.check_complete_export(&location, &progress)?;
-        location.activate(&progress)
+        location.activate(target, &progress)
     })();
     if let Err(error) = result {
         location.restore_after_error(&error, &progress)?;

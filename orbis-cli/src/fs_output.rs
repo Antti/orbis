@@ -286,14 +286,14 @@ fn still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> bool {
 }
 
 #[cfg(unix)]
-fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     use cap_std::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -311,7 +311,7 @@ fn file_identity(file: &File) -> io::Result<(u64, u64)> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_identity(_file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn file_identity(_file: &File) -> io::Result<(u64, u64)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "file identity unavailable",

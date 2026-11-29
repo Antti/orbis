@@ -47,17 +47,24 @@ fn malformed_export_json_preserves_the_parse_error_for_verification_and_resume()
     }
 }
 
-struct CancelManifestReadAfter {
+enum ManifestReadAction<'a> {
+    Cancel,
+    Replace(&'a (dyn Fn() + Send + Sync)),
+}
+
+struct DuringManifestRead<'a> {
     after: &'static str,
+    action: ManifestReadAction<'a>,
     armed: AtomicBool,
     reading: AtomicBool,
     bytes: std::sync::atomic::AtomicU64,
 }
 
-impl CancelManifestReadAfter {
-    fn new(after: &'static str) -> Self {
+impl<'a> DuringManifestRead<'a> {
+    fn new(after: &'static str, action: ManifestReadAction<'a>) -> Self {
         Self {
             after,
+            action,
             armed: false.into(),
             reading: false.into(),
             bytes: 0.into(),
@@ -65,7 +72,7 @@ impl CancelManifestReadAfter {
     }
 }
 
-impl ExtractProgress for CancelManifestReadAfter {
+impl ExtractProgress for DuringManifestRead<'_> {
     fn phase(&self, name: &str) {
         if name == self.after {
             self.armed.store(true, Ordering::Relaxed);
@@ -77,13 +84,19 @@ impl ExtractProgress for CancelManifestReadAfter {
     }
 
     fn bytes_processed(&self, bytes: u64) {
-        if self.reading.load(Ordering::Relaxed) {
-            self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if !self.reading.load(Ordering::Relaxed) || bytes == 0 {
+            return;
+        }
+        let previous = self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if previous == 0
+            && let ManifestReadAction::Replace(replace) = self.action
+        {
+            replace();
         }
     }
 
     fn is_cancelled(&self) -> bool {
-        self.bytes.load(Ordering::Relaxed) > 0
+        matches!(self.action, ManifestReadAction::Cancel) && self.bytes.load(Ordering::Relaxed) > 0
     }
 }
 
@@ -109,7 +122,7 @@ fn cancellation_in_the_activation_manifest_preserves_the_update_and_rollback() {
     let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
     let third = Pkg::new(update("01.11", "base.txt", b"THIRD")).unwrap();
     let plan = install::plan(&third, &output).unwrap();
-    let progress = CancelManifestReadAfter::new("Activating update");
+    let progress = DuringManifestRead::new("Activating update", ManifestReadAction::Cancel);
 
     let error = target.apply_update(&third, &plan, &progress).unwrap_err();
     assert!(matches!(
@@ -133,9 +146,10 @@ fn cancellation_in_the_activation_manifest_preserves_the_update_and_rollback() {
 fn cancellation_in_the_final_manifest_stops_every_export_verifier() {
     fn check(
         size: u64,
-        verify: impl FnOnce(&CancelManifestReadAfter) -> install::Result<install::DirectoryReport>,
+        verify: impl FnOnce(&DuringManifestRead) -> install::Result<install::DirectoryReport>,
     ) {
-        let progress = CancelManifestReadAfter::new("Verifying exported files");
+        let progress =
+            DuringManifestRead::new("Verifying exported files", ManifestReadAction::Cancel);
         let error = verify(&progress).unwrap_err();
         assert!(matches!(
             error,
@@ -156,6 +170,100 @@ fn cancellation_in_the_final_manifest_stops_every_export_verifier() {
     });
     check(size, |progress| opened.verify(progress));
     check(size, |progress| receipt.verify(progress));
+}
+
+#[test]
+fn manifest_replaced_during_final_read_preserves_the_installed_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    pad_export_manifest(&output);
+    install_update(&output, "base.txt", b"FIRST");
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let second = Pkg::new(update("01.10", "base.txt", b"SECOND")).unwrap();
+    let plan = install::plan(&second, &output).unwrap();
+
+    let path = output.join(install::directory::MANIFEST);
+    let mut manifest: install::directory::ExportManifest =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest.complete = false;
+    let replacement = temp.path().join("incomplete.json");
+    fs::write(&replacement, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let replace = || {
+        fs::rename(&path, temp.path().join("old.json")).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+    };
+    let progress =
+        DuringManifestRead::new("Activating update", ManifestReadAction::Replace(&replace));
+    let error = target.apply_update(&second, &plan, progress).unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
+    let status = install::status(&output, SilentProgress).unwrap();
+    assert!(!status.pending_recovery && status.issues.is_empty());
+    assert_eq!(status.active_version.as_deref(), Some("01.09"));
+    assert_eq!(status.rollback, "base");
+    assert_eq!(
+        fs::read(temp.path().join("export-UPDATE/base.txt")).unwrap(),
+        b"FIRST"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_replaced_during_final_read_cannot_receive_a_verification_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    let moved = temp.path().join("moved");
+    let replacement = temp.path().join("replacement");
+    let receipt = export_for_verification(&base, &output, false, SilentProgress).unwrap();
+    pad_export_manifest(&output);
+    export_merged(&base, &replacement, SilentProgress).unwrap();
+    fs::write(replacement.join("base.txt"), b"UNVERIFIED").unwrap();
+    let mut opened = install::inspect_export(&output).unwrap().unwrap();
+    let swap = || {
+        fs::rename(&output, &moved).unwrap();
+        fs::rename(&replacement, &output).unwrap();
+    };
+    let check = |result: install::Result<install::DirectoryReport>| {
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("export destination changed"),
+            "{error}"
+        );
+        fs::rename(&output, &replacement).unwrap();
+        fs::rename(&moved, &output).unwrap();
+    };
+    let progress = || {
+        DuringManifestRead::new(
+            "Verifying exported files",
+            ManifestReadAction::Replace(&swap),
+        )
+    };
+    check(install::verify_directory(&output, progress()));
+    check(opened.verify(progress()));
+    check(receipt.verify(progress()));
+}
+
+#[test]
+fn manifest_edited_during_final_read_cannot_receive_a_verification_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    pad_export_manifest(&output);
+    let path = output.join(install::directory::MANIFEST);
+    let mut manifest: install::directory::ExportManifest =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest.complete = false;
+    let incomplete = serde_json::to_vec(&manifest).unwrap();
+    let rewrite = || fs::write(&path, &incomplete).unwrap();
+    let progress = DuringManifestRead::new(
+        "Verifying exported files",
+        ManifestReadAction::Replace(&rewrite),
+    );
+    let error = install::verify_directory(&output, progress).unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
 }
 
 #[test]

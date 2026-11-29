@@ -17,8 +17,12 @@ struct Journal {
 }
 
 impl Layout {
-    fn journal(&self, operation: Operation, progress: &impl ExtractProgress) -> Result<State> {
-        let before = self.state()?;
+    fn journal(
+        &self,
+        operation: Operation,
+        before: &State,
+        progress: &impl ExtractProgress,
+    ) -> Result<()> {
         // Cancellation ends here for both install and rollback. Once journaled,
         // the renames must finish or be recovered as a single transaction.
         crate::inventory::check_cancelled(progress)?;
@@ -31,8 +35,7 @@ impl Layout {
                 before: before.clone(),
             },
         )?;
-        checkpoint("journal")?;
-        Ok(before)
+        checkpoint("journal")
     }
     fn sync_renames(&self) -> Result<()> {
         sync_dir(self.manager()?)?;
@@ -63,9 +66,11 @@ impl Layout {
         let _ = self.clean_uncommitted();
         Ok(())
     }
-    pub fn activate<P: ExtractProgress>(&self, progress: &P) -> Result<()> {
+    pub fn activate<P: ExtractProgress>(&self, target: &GameTarget, progress: &P) -> Result<()> {
         let root = self.manager()?;
-        let before = self.journal(Operation::Install, progress)?;
+        let before = self.state()?;
+        target.check_complete_export(self, progress)?;
+        self.journal(Operation::Install, &before, progress)?;
         if exists(root, "previous")? {
             require_directory(root, "previous")?;
             root.rename("previous", root, "retired")?;
@@ -95,7 +100,8 @@ impl Layout {
     }
     pub fn rollback_transaction<P: ExtractProgress>(&self, progress: &P) -> Result<()> {
         let root = self.manager()?;
-        let before = self.journal(Operation::Rollback, progress)?;
+        let before = self.state()?;
+        self.journal(Operation::Rollback, &before, progress)?;
         self.parent.rename(&self.active, root, "retired")?;
         self.sync_renames()?;
         checkpoint("retired")?;
