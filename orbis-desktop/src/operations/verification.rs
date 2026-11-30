@@ -1,4 +1,5 @@
 use super::*;
+use orbis_cli::ExtractOptions;
 use orbis_integrity::Status;
 use serde::Serialize;
 use std::{collections::BTreeMap, time::SystemTime};

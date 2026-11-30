@@ -484,3 +484,73 @@ fn resume_precedes_overwrite_and_disabling_it_restores_the_builder_policy() {
             .is_err()
     );
 }
+
+#[test]
+fn large_folder_selection_keeps_only_requested_directories_and_file_parents() {
+    let roots = [
+        "world/textures".into(),
+        "config/options.ini".into(),
+        "empty".into(),
+    ];
+    let mut selection = Selection::new(&roots).unwrap();
+    let files = (0..50_000)
+        .map(|i| PathBuf::from(format!("world/textures/{i}.bin")))
+        .chain([
+            PathBuf::from("config/options.ini"),
+            PathBuf::from("unrelated/file"),
+        ])
+        .collect();
+    let files = selection
+        .filter(files, |p| Some(p.as_path()), &SilentProgress)
+        .unwrap();
+    assert_eq!(files.len(), 50_001);
+    let dirs = (0..10_000)
+        .map(|i| PathBuf::from(format!("sibling-{i}")))
+        .chain(
+            [
+                "world",
+                "world/textures",
+                "world/textures/empty",
+                "config",
+                "empty",
+            ]
+            .map(PathBuf::from),
+        )
+        .collect();
+    let dirs = selection
+        .filter_dirs(dirs, files.iter().map(|p| p.as_path()), &SilentProgress)
+        .unwrap();
+    assert_eq!(
+        dirs,
+        [
+            "world",
+            "world/textures",
+            "world/textures/empty",
+            "config",
+            "empty"
+        ]
+        .map(PathBuf::from)
+    );
+    selection.require_found(&roots).unwrap();
+}
+
+#[test]
+fn cancellation_is_checked_before_opening_a_queued_empty_directory() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // uroot contains one empty subfolder. Cancel after the root and its single
+    // entry have been visited, immediately before the subfolder is opened.
+    struct CancelAtChild(AtomicUsize);
+    impl ExtractProgress for CancelAtChild {
+        fn is_cancelled(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed) >= 2
+        }
+    }
+    let mut inner = pfs("empty", &[], false);
+    le32(&mut inner, 3 * BS + 4, 3);
+    let package = Pkg::new(pkg(inner)).unwrap();
+    let extractor = PkgExtractor::new(&package, CancelAtChild(AtomicUsize::new(0)), false);
+    assert!(matches!(
+        extractor.list_files(),
+        Err(ExtractError::Cancelled)
+    ));
+}

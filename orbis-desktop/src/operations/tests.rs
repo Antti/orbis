@@ -169,7 +169,6 @@ fn passcode_unlocks_inspection_and_extraction_and_wrong_values_never_fall_back()
     let output = dir.path().join("output");
     let result = run(
         Operation::Extract {
-            options: Default::default(),
             source: unlocked_source.clone(),
             output: output.clone(),
             resume: false,
@@ -189,7 +188,6 @@ fn passcode_unlocks_inspection_and_extraction_and_wrong_values_never_fall_back()
     let untouched = dir.path().join("bad-output");
     let error = run(
         Operation::Extract {
-            options: Default::default(),
             source: PackageSource::new(path.clone(), Some(Arc::new(bad))),
             output: untouched.clone(),
             resume: false,
@@ -611,7 +609,6 @@ fn extraction_preserves_another_games_sfo_without_offering_to_open_it() {
     fs::write(&path, bytes).unwrap();
     let result = run(
         Operation::Extract {
-            options: Default::default(),
             source: source(&path),
             output: output.clone(),
             resume: false,
@@ -629,26 +626,15 @@ fn extraction_preserves_another_games_sfo_without_offering_to_open_it() {
     );
 }
 
-fn pkg_with_sce_sys_file(name: &str, contents: &[u8]) -> Vec<u8> {
-    use common::{BS, dirent, le32, le64};
-    let mut image = common::pfs(name, contents, false);
-    // Insert a directory between uroot and the fixture's file.
-    image.resize(6 * BS, 0);
-    le64(&mut image, 0x28, 6);
-    le64(&mut image, 0x30, 4);
-    let dir_inode = BS + 3 * 168;
-    image.copy_within(BS + 168..BS + 2 * 168, dir_inode);
-    le32(&mut image, dir_inode + 100, 5);
-    dirent(&mut image[2 * BS..], 3, 3, "uroot");
-    dirent(&mut image[5 * BS..], 1, 3, "sce_sys");
-    common::pkg(image)
-}
-
 #[test]
 fn selecting_a_shared_folder_extracts_its_metadata_and_game_files() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("game.pkg");
-    fs::write(&path, pkg_with_sce_sys_file("payload.txt", b"payload")).unwrap();
+    fs::write(
+        &path,
+        common::pkg_with_sce_sys_file("payload.txt", b"payload"),
+    )
+    .unwrap();
     let Outcome::Contents(contents) =
         run(Operation::Browse(source(&path)), &SilentProgress).unwrap()
     else {
@@ -666,7 +652,7 @@ fn selecting_a_shared_folder_extracts_its_metadata_and_game_files() {
     let selection = ["sce_sys".to_owned()].into();
     run(
         contents
-            .extract_selected(&selection, output.clone())
+            .extract_selected(ExtractionScope::All, &selection, output.clone())
             .unwrap(),
         &SilentProgress,
     )
@@ -679,17 +665,57 @@ fn selecting_a_shared_folder_extracts_its_metadata_and_game_files() {
 }
 
 #[test]
+fn selected_extraction_rejects_a_replacement_with_the_same_name_size_and_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.pkg");
+    fs::write(&path, common::pkg(common::pfs("asset", b"old", false))).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let browse = || {
+        let Outcome::Contents(contents) =
+            run(Operation::Browse(source(&path)), &SilentProgress).unwrap()
+        else {
+            panic!("expected contents")
+        };
+        contents
+    };
+    let selection = ["asset".to_owned()].into();
+    let output = dir.path().join("out");
+    let extract = |contents: &PackageContents| {
+        run(
+            contents
+                .extract_selected(ExtractionScope::All, &selection, output.clone())
+                .unwrap(),
+            &SilentProgress,
+        )
+    };
+
+    let listing = browse();
+    fs::rename(&path, dir.path().join("old.pkg")).unwrap();
+    fs::write(&path, common::pkg(common::pfs("asset", b"new", false))).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let error = extract(&listing).unwrap_err();
+    assert!(error.details.contains("selected PKG changed"), "{error:?}");
+    assert!(!output.exists());
+    extract(&browse()).unwrap();
+    assert_eq!(fs::read(output.join("asset")).unwrap(), b"new");
+}
+
+#[test]
 fn complete_extraction_recognizes_a_base_sfo_from_the_inner_filesystem() {
     let temp = tempfile::tempdir().unwrap();
     let metadata = common::sfo("CUSA00000", "gd", "01.00");
-    let mut bytes = pkg_with_sce_sys_file("param.sfo", &metadata);
+    let mut bytes = common::pkg_with_sce_sys_file("param.sfo", &metadata);
     common::be32(&mut bytes, 0x10, 2); // Keep the two key entries, omit the outer PARAM.SFO.
     let path = temp.path().join("base.pkg");
     fs::write(&path, bytes).unwrap();
     let output = temp.path().join("game");
     let result = run(
         Operation::Extract {
-            options: Default::default(),
             source: source(&path),
             output: output.clone(),
             resume: false,
@@ -729,7 +755,6 @@ fn inspects_then_extracts_real_package_without_a_cli() {
     let output = dir.path().join("output");
     let result = run(
         Operation::Extract {
-            options: Default::default(),
             source: source(&path),
             output: output.clone(),
             resume: false,
@@ -757,7 +782,6 @@ fn resume_reuses_matching_files_and_preserves_conflicting_files() {
     let extract = |resume| {
         run(
             Operation::Extract {
-                options: Default::default(),
                 source: source(&path),
                 output: output.clone(),
                 resume,
@@ -957,7 +981,6 @@ fn incomplete_extraction_is_not_reported_as_success() {
     assert!(!info.warnings.is_empty());
     let result = run(
         Operation::Extract {
-            options: Default::default(),
             source: source(&path),
             output: dir.path().join("output"),
             resume: false,
@@ -984,7 +1007,6 @@ fn cancellation_creates_no_output_and_is_distinct_from_failure() {
     progress.cancelled.store(true, Ordering::Relaxed);
     let error = run(
         Operation::Extract {
-            options: Default::default(),
             source: source(&path),
             output: output.clone(),
             resume: false,

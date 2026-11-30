@@ -537,7 +537,6 @@ impl OrbisApp {
                             .clicked()
                         {
                             self.start(Operation::Extract {
-                                options: Default::default(),
                                 source,
                                 output: output.unwrap(),
                                 resume: self.resume,

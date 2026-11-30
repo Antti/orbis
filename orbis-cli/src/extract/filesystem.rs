@@ -1,4 +1,4 @@
-use super::{ExtractError, output::valid_name};
+use super::{ExtractError, check_cancelled, output::valid_name};
 use crate::ExtractProgress;
 use orbis_pfs::directory::DirEntry;
 use orbis_pkg::Pkg;
@@ -112,6 +112,7 @@ fn collect_pfs_items<'a>(
     let mut pending = vec![(dir, PathBuf::new(), String::from("/"))];
     let mut visited = HashSet::new();
     while let Some((dir, output, pfs_path)) = pending.pop() {
+        check_cancelled(progress)?;
         if !visited.insert(dir.inode_number()) {
             return Err(ExtractError::RepeatedDirectory { path: pfs_path });
         }
@@ -123,9 +124,7 @@ fn collect_pfs_items<'a>(
             })?;
 
         for (name, item) in items {
-            if progress.is_cancelled() {
-                return Err(ExtractError::Cancelled);
-            }
+            check_cancelled(progress)?;
             let name_str =
                 std::str::from_utf8(&name).map_err(|_| ExtractError::UnsupportedFileName {
                     path: format!("{}{}", pfs_path, String::from_utf8_lossy(&name)),

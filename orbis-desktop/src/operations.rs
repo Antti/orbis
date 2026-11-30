@@ -1,5 +1,5 @@
 //! Desktop operations use the same parser, extractor, and installer as the CLI.
-use orbis_cli::{ExtractError, ExtractOptions, ExtractProgress, PkgExtractor, install};
+use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope, PkgExtractor, install};
 use orbis_pkg::{
     EntryDataError, ParamSfoError,
     entry::EntryId,
@@ -16,7 +16,7 @@ use std::{
 mod contents;
 mod passcode;
 mod verification;
-pub use contents::PackageContents;
+pub use contents::{BrowsedPackage, PackageContents};
 pub use passcode::Passcode;
 pub use verification::VerificationReport;
 
@@ -53,37 +53,39 @@ impl PackageSource {
         Self { path, passcode }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     fn open(&self) -> Result<orbis_cli::MappedPackage> {
         // The selected input must stay unchanged during the operation. Orbis never writes to it.
-        let mut pkg = unsafe { orbis_cli::inspect_pkg(&self.path)? };
-        if let Some(passcode) = &self.passcode {
-            pkg.load_passcode_with_diagnostics(passcode.bytes())?;
-        }
-        let _ = pkg.load_entry_keys();
-        Ok(pkg)
+        let pkg = unsafe { orbis_cli::inspect_pkg(&self.path)? };
+        unlock(pkg, self.passcode.as_deref())
     }
 
-    fn open_filesystem(
+    fn open_update(
         &self,
-        update: Option<(&Path, install::InstallMode)>,
+        base: &Path,
+        mode: install::InstallMode,
         progress: &impl ExtractProgress,
     ) -> Result<orbis_cli::MappedPackage> {
         let mut pkg = self.open()?;
-        if let Some((base, mode)) = update {
-            install::inspect_update(&pkg)
-                .readiness
-                .require_readable_for(base, mode)?;
-        }
+        install::inspect_update(&pkg)
+            .readiness
+            .require_readable_for(base, mode)?;
         orbis_cli::prepare_filesystem(&mut pkg)?;
         if progress.is_cancelled() {
             return Err(ExtractError::Cancelled.into());
         }
         Ok(pkg)
     }
+}
+
+fn unlock(
+    mut pkg: orbis_cli::MappedPackage,
+    passcode: Option<&Passcode>,
+) -> Result<orbis_cli::MappedPackage> {
+    if let Some(passcode) = passcode {
+        pkg.load_passcode_with_diagnostics(passcode.bytes())?;
+    }
+    let _ = pkg.load_entry_keys();
+    Ok(pkg)
 }
 
 #[derive(Debug)]
@@ -129,9 +131,14 @@ pub enum Operation {
     OpenFolder(install::GameTarget),
     Extract {
         source: PackageSource,
-        options: ExtractOptions,
         output: PathBuf,
         resume: bool,
+    },
+    ExtractSelected {
+        package: Arc<BrowsedPackage>,
+        scope: ExtractionScope,
+        paths: Vec<String>,
+        output: PathBuf,
     },
     PreviewUpdate {
         package: UpdatePackage,
@@ -164,6 +171,7 @@ impl Operation {
             Self::Export(_) => "Exporting merged game",
             Self::VerifyExport(_) => "Verifying exported files",
             Self::Extract { .. } => "Extracting package",
+            Self::ExtractSelected { .. } => "Extracting selected paths",
             Self::PreviewUpdate { .. } => "Checking update",
             Self::InstallUpdate(_) => "Installing update",
             Self::CheckGame { .. } | Self::OpenFolder(_) => "Checking game folder",
@@ -185,8 +193,8 @@ impl Operation {
             Self::Inspect(_) => {
                 "Choose a PlayStation 4 PKG file. Other .pkg formats are not supported."
             }
-            Self::Extract { options, .. } if !options.paths.is_empty() => {
-                "Matching files can be reused. Choose a different destination if an existing file conflicts."
+            Self::ExtractSelected { .. } => {
+                "If the package changed, go back and browse it again. Choose a different destination if an existing file conflicts."
             }
             Self::Extract { .. } => {
                 "Completed files remain in the destination. To retry, select the same folder and enable Resume. Conflicting files are preserved; choose a new folder if needed."
@@ -347,10 +355,22 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
         }
         Operation::Extract {
             source,
-            options,
             output,
             resume,
-        } => extract(source, output, resume, &options, progress),
+        } => extract(
+            source.open()?,
+            output,
+            resume,
+            ExtractionScope::All,
+            &[],
+            progress,
+        ),
+        Operation::ExtractSelected {
+            package,
+            scope,
+            paths,
+            output,
+        } => extract(package.open()?, output, true, scope, &paths, progress),
         Operation::PreviewExport {
             base,
             output,
@@ -377,7 +397,7 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
         } => preview_update(package, base, mode, progress),
         Operation::InstallUpdate(preview) => {
             let UpdatePreview { source, base, plan } = *preview;
-            let pkg = source.open_filesystem(Some((base.path(), plan.mode)), progress)?;
+            let pkg = source.open_update(base.path(), plan.mode, progress)?;
             let target = base.with_update(*pkg.header().content_id(), progress)?;
             let plan = target.apply_update(&pkg, &plan, progress)?;
             Ok(Outcome::UpdateInstalled {
@@ -453,7 +473,7 @@ fn preview_update(
             Outcome::UpdateTarget(update.check_target(target.path(), mode).map(|()| base))
         }
         UpdatePackage::Readable { source, .. } => {
-            let pkg = source.open_filesystem(Some((target.path(), mode)), progress)?;
+            let pkg = source.open_update(target.path(), mode, progress)?;
             let plan = install::plan_with_mode(&pkg, target.path(), mode, progress)?;
             Outcome::Preview(Box::new(UpdatePreview { source, base, plan }))
         }
@@ -535,31 +555,29 @@ fn inspect(source: &PackageSource) -> Result<PackageInfo> {
 }
 
 fn extract(
-    source: PackageSource,
+    mut pkg: orbis_cli::MappedPackage,
     output: PathBuf,
     resume: bool,
-    options: &ExtractOptions,
+    scope: ExtractionScope,
+    paths: &[String],
     progress: &impl ExtractProgress,
 ) -> Result<Outcome> {
-    let pkg = if options.metadata_only {
-        source.open()?
-    } else {
-        source.open_filesystem(None, progress)?
-    };
+    if scope != ExtractionScope::Metadata {
+        orbis_cli::prepare_filesystem(&mut pkg)?;
+    }
     // Never overwrite a different file, including when resuming.
     let report = PkgExtractor::new(&pkg, progress, false)
         .with_resume(resume)
-        .extract_with_options(&output, options)?;
+        .extract_paths(&output, scope, paths)?;
     let incomplete = !report.skipped.is_empty();
-    let is_base = options.paths.is_empty()
-        && !options.metadata_only
+    let is_base = paths.is_empty()
         && !incomplete
         && install::base_metadata(&output)
             .is_ok_and(|base| base.content_id == pkg.header().content_id().as_str());
     Ok(Outcome::Finished {
         title: if incomplete {
             "Extraction incomplete"
-        } else if !options.paths.is_empty() {
+        } else if !paths.is_empty() {
             "Selection extracted"
         } else {
             "Extraction complete"

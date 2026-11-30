@@ -1,10 +1,12 @@
 use super::{Operation, egui, human_size};
 use crate::{operations::PackageContents, theme};
+use orbis_cli::ExtractionScope;
 use std::collections::BTreeSet;
 
 pub(super) struct ContentsBrowser {
     contents: PackageContents,
     query: String,
+    scope: ExtractionScope,
     matches: Vec<usize>,
     // Only explicit selections. A selected folder covers all its descendants, even when filtered.
     selected: BTreeSet<String>,
@@ -13,6 +15,7 @@ pub(super) struct ContentsBrowser {
 impl ContentsBrowser {
     pub(super) fn new(contents: PackageContents) -> Self {
         Self {
+            scope: ExtractionScope::All,
             matches: (0..contents.items.len()).collect(),
             contents,
             query: String::new(),
@@ -29,7 +32,11 @@ impl ContentsBrowser {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, item)| {
-                    (query.is_empty() || item.path.to_lowercase().contains(&query)).then_some(i)
+                    let visible = self.scope == ExtractionScope::All
+                        || item.scope == ExtractionScope::All
+                        || self.scope == item.scope;
+                    (visible && (query.is_empty() || item.path.to_lowercase().contains(&query)))
+                        .then_some(i)
                 }),
         );
     }
@@ -69,7 +76,8 @@ impl ContentsBrowser {
                 }
             });
         });
-        self.contents.extract_selected(&self.selected, output?)
+        self.contents
+            .extract_selected(self.scope, &self.selected, output?)
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui) -> bool {
@@ -85,7 +93,7 @@ impl ContentsBrowser {
         if back {
             return true;
         }
-        super::view::path_label(ui, self.contents.source.path(), "");
+        super::view::path_label(ui, self.contents.package.file.path(), "");
         if let Some(error) = &self.contents.filesystem_error {
             super::view::warning(
                 ui,
@@ -95,7 +103,29 @@ impl ContentsBrowser {
                 ui.label(error);
             });
         }
-        let changed = ui
+        let mut changed = false;
+        if self.contents.has_overlaps() {
+            ui.label("Some paths occur in both sources. Choose a source to extract those paths.");
+            let previous = self.scope;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.scope, ExtractionScope::All, "All contents");
+                ui.selectable_value(
+                    &mut self.scope,
+                    ExtractionScope::Metadata,
+                    "Package metadata",
+                );
+                ui.selectable_value(
+                    &mut self.scope,
+                    ExtractionScope::Filesystem,
+                    "Game filesystem",
+                );
+            });
+            if previous != self.scope {
+                self.selected.clear();
+                changed = true;
+            }
+        }
+        changed |= ui
             .add(
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text("Search paths")
@@ -127,11 +157,19 @@ impl ContentsBrowser {
                     .path
                     .match_indices('/')
                     .any(|(end, _)| self.selected.contains(&item.path[..end]));
+                let needs_layer = !self.contents.selectable(self.scope, &item.path);
                 let mut checked = inherited || self.selected.contains(&item.path);
-                let label = match item.bytes {
+                let mut label = match item.bytes {
                     Some(_) => item.path.clone(),
                     None => format!("{}/", item.path),
                 };
+                if needs_layer {
+                    match item.scope {
+                        ExtractionScope::Metadata => label.push_str(" (package metadata)"),
+                        ExtractionScope::Filesystem => label.push_str(" (game filesystem)"),
+                        ExtractionScope::All => {}
+                    }
+                }
                 let toggled = ui
                     .horizontal(|ui| {
                         let width = (ui.available_width() - 90.0).max(0.0);
@@ -141,11 +179,11 @@ impl ContentsBrowser {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add_enabled(
-                                        !inherited,
+                                        !inherited && !needs_layer,
                                         egui::Checkbox::new(&mut checked, label),
                                     )
                                     .on_hover_text(&item.path)
-                                    .on_disabled_hover_text("Included with the selected folder")
+                                    .on_disabled_hover_text(if needs_layer { "Choose Package metadata or Game filesystem to extract this path" } else { "Included with the selected folder" })
                                     .changed()
                                 },
                             )
@@ -188,7 +226,7 @@ mod tests {
         let browser = app.contents.as_ref().unwrap();
         browser
             .contents
-            .extract_selected(&browser.selected, output.to_owned())
+            .extract_selected(browser.scope, &browser.selected, output.to_owned())
     }
 
     fn open_browser(path: &Path) -> OrbisApp {
@@ -295,6 +333,50 @@ mod tests {
         app.open(path);
         assert!(app.contents.is_none());
         finish(&mut app);
+    }
+
+    #[test]
+    fn overlapping_files_can_be_extracted_from_either_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("overlap.pkg");
+        fs::write(
+            &path,
+            common::pkg_with_sce_sys_file("param.sfo", b"game copy"),
+        )
+        .unwrap();
+        let mut app = open_browser(&path);
+        let tree = frame(&mut app, Default::default());
+        for label in [
+            "sce_sys/param.sfo (package metadata)",
+            "sce_sys/param.sfo (game filesystem)",
+            "sce_sys/",
+        ] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(label) && n.is_disabled()),
+                "{label}"
+            );
+        }
+        for (source, expected) in [
+            ("Package metadata", b"NEW".as_slice()),
+            ("Game filesystem", b"game copy".as_slice()),
+        ] {
+            click(&mut app, source);
+            let output = temp.path().join(source);
+            assert!(
+                extraction(&app, &output).is_none(),
+                "changing source clears the previous selection"
+            );
+            click(&mut app, "sce_sys/param.sfo");
+            app.start(extraction(&app, &output).unwrap());
+            finish(&mut app);
+            assert_eq!(
+                fs::read(output.join("sce_sys/param.sfo")).unwrap(),
+                expected
+            );
+            click(&mut app, "Done");
+        }
     }
 
     #[test]
