@@ -359,7 +359,7 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
         } => preview_update(package, base, mode, progress),
         Operation::InstallUpdate(preview) => {
             let UpdatePreview { source, base, plan } = *preview;
-            let pkg = source.open_filesystem(Some((&base.path, plan.mode)), progress)?;
+            let pkg = source.open_filesystem(Some((base.path(), plan.mode)), progress)?;
             let target = base.with_update(*pkg.header().content_id(), progress)?;
             let plan = target.apply_update(&pkg, &plan, progress)?;
             Ok(Outcome::UpdateInstalled {
@@ -369,7 +369,7 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
         }
         Operation::CheckGame { target } => check_game(target, progress),
         Operation::RollbackSeparate { target, plan } => {
-            plan.apply(&target.path, progress)?;
+            plan.apply(target.path(), progress)?;
             Ok(Outcome::GameChanged {
                 target,
                 title: "Rollback complete",
@@ -432,11 +432,11 @@ fn preview_update(
     target.validate_complete_export(progress)?;
     let outcome = match package {
         UpdatePackage::Locked(update) => {
-            Outcome::UpdateTarget(update.check_target(&target.path, mode))
+            Outcome::UpdateTarget(update.check_target(target.path(), mode))
         }
         UpdatePackage::Readable { source, .. } => {
-            let pkg = source.open_filesystem(Some((&target.path, mode)), progress)?;
-            let plan = install::plan_with_mode(&pkg, &target.path, mode, progress)?;
+            let pkg = source.open_filesystem(Some((target.path(), mode)), progress)?;
+            let plan = install::plan_with_mode(&pkg, target.path(), mode, progress)?;
             Outcome::Preview(Box::new(UpdatePreview { source, base, plan }))
         }
     };

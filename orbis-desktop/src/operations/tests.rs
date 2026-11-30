@@ -692,7 +692,7 @@ fn previews_and_installs_updates_without_changing_the_base() {
         fs::read(plan.destination.join("new.txt")).unwrap(),
         b"NEW DATA"
     );
-    assert_eq!(target.path, base.canonicalize().unwrap());
+    assert_eq!(target.path(), base.canonicalize().unwrap());
     assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"BASE");
     assert!(!base.join("new.txt").exists());
 }
@@ -1031,7 +1031,10 @@ fn merge_preview_install_and_restore_work_without_the_original_package() {
     else {
         panic!()
     };
-    assert_eq!(fs::read(target.path.join("new.txt")).unwrap(), b"NEW DATA");
+    assert_eq!(
+        fs::read(target.path().join("new.txt")).unwrap(),
+        b"NEW DATA"
+    );
     fs::remove_file(&path).unwrap();
     let Outcome::GameStatus { status, .. } = run(
         Operation::CheckGame {

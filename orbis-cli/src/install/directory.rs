@@ -174,10 +174,10 @@ impl OpenedExport {
         Ok(Some(self.selected_manifest(dir, progress)?.complete))
     }
 
-    pub(super) fn bind_install_path(&mut self, resolved: &Path) -> Result<()> {
-        let dir = Dir::open_ambient_dir(resolved, ambient_authority())?;
+    pub(super) fn bind_install_path(&mut self, resolved: PathBuf) -> Result<()> {
+        let dir = Dir::open_ambient_dir(&resolved, ambient_authority())?;
         check_export_identity(&dir, self.identity)?;
-        resolved.clone_into(&mut self.path);
+        self.path = resolved;
         Ok(())
     }
 

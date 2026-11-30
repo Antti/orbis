@@ -13,7 +13,7 @@ mod view;
 use game::FolderView;
 use orbis_cli::install::{DirectoryReport, ExportTarget, GameTarget, InstallMode};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -64,10 +64,10 @@ impl Default for UpdateBase {
 }
 
 impl UpdateBase {
-    fn path(&self) -> Option<&PathBuf> {
+    fn path(&self) -> Option<&Path> {
         match self {
-            Self::Pick(path) => path.as_ref(),
-            Self::Game(target) => Some(&target.path),
+            Self::Pick(path) => path.as_deref(),
+            Self::Game(target) => Some(target.path()),
         }
     }
     fn target(&self) -> Option<GameTarget> {
@@ -136,7 +136,7 @@ impl OrbisApp {
         self.package = None;
         self.artwork = None;
         self.parent = None;
-        if !matches!((&self.base, &base), (UpdateBase::Game(old), UpdateBase::Game(new)) if old.path == new.path)
+        if !matches!((&self.base, &base), (UpdateBase::Game(old), UpdateBase::Game(new)) if old.path() == new.path())
         {
             self.mode = InstallMode::Separate;
         }
@@ -301,7 +301,7 @@ impl OrbisApp {
                 title,
                 message,
             }) => {
-                self.finish_game_action(title, message, target.path.clone(), Some(target));
+                self.finish_game_action(title, message, target.path().to_owned(), Some(target));
             }
             Ok(Outcome::UpdateInstalled { target, plan }) => {
                 let from_game = matches!(self.base, UpdateBase::Game(_));

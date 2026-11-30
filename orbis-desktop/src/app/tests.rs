@@ -635,7 +635,7 @@ fn refresh_discovers_a_manifest_copied_after_opening_a_plain_game() {
     let mut app = OrbisApp::default();
     app.open(copy.clone());
     finish(&mut app);
-    assert_eq!(opened_game(&app).target.path, copy);
+    assert_eq!(opened_game(&app).target.path(), copy);
     fs::rename(pending, manifest).unwrap();
     click(&mut app, "Refresh");
     finish(&mut app);
@@ -949,7 +949,7 @@ fn extracted_game_can_preview_retry_and_install_an_update() {
     finish(&mut app);
     click(&mut app, "Open game folder in Orbis");
     finish(&mut app);
-    assert_eq!(opened_game(&app).target.path, base);
+    assert_eq!(opened_game(&app).target.path(), base);
     assert!(
         frame(&mut app, Default::default())
             .nodes
@@ -1005,7 +1005,7 @@ fn extracted_game_can_preview_retry_and_install_an_update() {
     click(&mut app, "Done");
     finish(&mut app);
     let game = opened_game(&app);
-    assert_eq!(game.target.path, base.canonicalize().unwrap());
+    assert_eq!(game.target.path(), base.canonicalize().unwrap());
     assert_eq!(
         game.status.as_ref().unwrap().active_version.as_deref(),
         Some("01.12")
@@ -1619,7 +1619,7 @@ fn contextual_update_accepts_a_passcode_and_rereads_the_game_on_back() {
     assert!(app.update_target.preview().is_some());
     click(&mut app, "Back to game");
     finish(&mut app);
-    assert_eq!(opened_game(&app).target.path, base);
+    assert_eq!(opened_game(&app).target.path(), base);
     assert!(
         app.package.is_none() && app.passcode.is_none() && app.update_target.preview().is_none()
     );
@@ -1754,7 +1754,7 @@ fn redirecting_a_link_after_install_keeps_refresh_and_restore_on_the_installed_g
             game.status.as_ref().unwrap().active_version.as_deref(),
             Some("01.12")
         );
-        assert_eq!(game.target.path, first.canonicalize().unwrap());
+        assert_eq!(game.target.path(), first.canonicalize().unwrap());
         if mode == InstallMode::Merge {
             click(&mut app, "Restore base");
         } else {
@@ -1891,7 +1891,7 @@ fn back_from_a_merged_target_waits_for_an_explicit_update_check() {
     click(&mut app, "Back");
     assert!(app.folder.is_none() && app.job.is_none() && app.update_target.preview().is_none());
     assert_eq!(app.package.as_ref().unwrap().path, path);
-    assert_eq!(app.base.path(), Some(&base));
+    assert_eq!(app.base.path(), Some(base.as_path()));
     click(&mut app, "Check update");
     finish(&mut app);
     assert_eq!(

@@ -212,7 +212,7 @@ impl OrbisApp {
             ui,
             frame,
             "Original base game",
-            state.base.as_ref().map(|base| base.path.as_path()),
+            state.base.as_ref().map(GameTarget::path),
         ) {
             state.base = Some(GameTarget::open(path));
             changed = true;
@@ -393,7 +393,7 @@ mod tests {
         }
         click(&mut app, "Export this game…");
         let export = app.export.as_mut().unwrap();
-        assert_eq!(export.base.as_ref().unwrap().path, base);
+        assert_eq!(export.base.as_ref().unwrap().path(), base);
         assert!(export.parent.is_none() && export.preview.is_none());
         export.parent = Some(temp.path().to_owned());
         click(&mut app, "Check export");
@@ -427,7 +427,7 @@ mod tests {
         click(&mut app, "Done");
         click(&mut app, "Back");
         assert!(app.export.is_none());
-        assert_eq!(opened_game(&app).target.path, base);
+        assert_eq!(opened_game(&app).target.path(), base);
     }
 
     #[test]
@@ -506,7 +506,7 @@ mod tests {
             else {
                 panic!("choosing a destination must start a new check");
             };
-            assert_eq!(selected.path, base);
+            assert_eq!(selected.path(), base);
             assert_eq!(output, next.join(name));
             assert_eq!(selected_resume, resume);
             assert!(state.preview.is_none());

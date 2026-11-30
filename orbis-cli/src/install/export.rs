@@ -113,7 +113,7 @@ fn prepare_preview(
     progress: &impl ExtractProgress,
 ) -> Result<(ExportEstimate, Option<ExportManifest>)> {
     check_cancelled(progress)?;
-    let location = storage::Layout::open(&base.path)?;
+    let location = storage::Layout::open(base.path())?;
     let destination = destination(&location, output, resume)?;
     let prepared = PreparedExport::new(
         &location,
@@ -270,7 +270,7 @@ fn export_impl<P: ExtractProgress>(
 ) -> Result<ExportedDirectory> {
     check_cancelled(&progress)?;
     // Validate the destination before creating the state directory/lock.
-    let location = storage::Layout::open(&base.path)?;
+    let location = storage::Layout::open(base.path())?;
     base.check_complete_export(&location, &progress)?;
     let destination = destination(&location, output, resume)?;
     let location = location.lock_for_write()?;

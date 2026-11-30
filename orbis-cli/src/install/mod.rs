@@ -305,7 +305,7 @@ fn run_install<R: AsRef<[u8]> + Sync>(
     preview: Option<&InstallPlan>,
     progress: impl ExtractProgress,
 ) -> Result<InstallPlan> {
-    let layout = Layout::open(&target.path)?;
+    let layout = Layout::open(target.path())?;
     target.check_complete_export(&layout, &progress)?;
     if let Some(preview) = preview {
         preview.check_target(&layout, pkg.header().content_id())?;

@@ -124,6 +124,30 @@ fn interrupted_apply_and_restore_recover_idempotently() {
     }
 }
 
+#[test]
+fn partial_restore_requires_a_pending_journal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = base_game(tmp.path());
+    let original = snapshot(&base);
+    merge(&base, "base.txt");
+    FAIL_AT.with(|f| f.set(Some("restore-unpublish")));
+    assert!(catch_unwind(AssertUnwindSafe(|| super::super::rollback(&base))).is_err());
+
+    let partial = snapshot(&base);
+    let pending = manager(&base).join(ACTIVE).join("pending.json");
+    let saved = tmp.path().join("saved-journal");
+    fs::rename(&pending, &saved).unwrap();
+    let status = super::super::status(&base, SilentProgress).unwrap();
+    assert!(!status.pending_recovery && !status.issues.is_empty());
+    assert!(super::super::rollback(&base).is_err());
+    assert_eq!(snapshot(&base), partial);
+    assert!(!pending.exists());
+
+    fs::rename(saved, pending).unwrap();
+    super::super::recover(&base).unwrap();
+    assert_eq!(snapshot(&base), original);
+}
+
 struct DuringMergeScan<F> {
     change: F,
     scanning: AtomicBool,

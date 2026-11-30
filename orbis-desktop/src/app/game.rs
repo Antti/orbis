@@ -13,7 +13,7 @@ impl FolderView {
     fn path(&self) -> &std::path::Path {
         match self {
             Self::Uninspected(path) => path,
-            Self::Game(game) => &game.target.path,
+            Self::Game(game) => game.target.path(),
             Self::Export(export) => export.opened().path(),
         }
     }
@@ -134,7 +134,7 @@ impl OrbisApp {
                     self.start(Operation::OpenFolder(GameTarget::open(path.clone())))
                 }
                 FolderView::Export(export) => {
-                    self.start(Operation::OpenFolder(export.clone().into_game()))
+                    self.start(Operation::OpenFolder(export.game_target()))
                 }
             }
             return;
@@ -225,7 +225,7 @@ impl OrbisApp {
                             && ui.button("Installation status…").clicked()
                         {
                             Some(Operation::CheckGame {
-                                target: info.clone().into_game(),
+                                target: info.game_target(),
                             })
                         } else {
                             None

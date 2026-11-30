@@ -37,52 +37,62 @@ impl Drop for ReadLock {
     }
 }
 
-/// A game opened directly, or selected as the destination for a specific update PKG.
+/// A folder selection and the update edition required for operations on it.
 #[derive(Clone, Debug)]
-pub struct GameTarget {
-    pub path: PathBuf,
+pub struct FolderTarget<F> {
+    pub(super) folder: F,
     pub(super) update: Option<ContentId>,
-    pub(super) export: ExportSelection,
 }
 
-/// An export open in the verifier, retaining the edition required for later game actions.
-#[derive(Clone, Debug)]
-pub struct ExportTarget {
-    export: Arc<OpenedExport>,
-    update: Option<ContentId>,
+impl<F> FolderTarget<F> {
+    fn with_folder<T>(&self, folder: T) -> FolderTarget<T> {
+        FolderTarget {
+            folder,
+            update: self.update,
+        }
+    }
 }
+
+/// A game opened directly, or selected as the destination for a specific update PKG.
+pub type GameTarget = FolderTarget<ExportSelection>;
+
+/// An export open in the verifier, retaining the edition required for later game actions.
+pub type ExportTarget = FolderTarget<Arc<OpenedExport>>;
 
 impl ExportTarget {
     pub fn opened(&self) -> &OpenedExport {
-        &self.export
+        &self.folder
     }
 
     pub fn verify(&mut self, progress: impl ExtractProgress) -> Result<super::DirectoryReport> {
-        Arc::make_mut(&mut self.export).verify(progress)
+        Arc::make_mut(&mut self.folder).verify(progress)
     }
 
-    pub fn into_game(self) -> GameTarget {
-        GameTarget {
-            path: self.export.path().to_owned(),
-            update: self.update,
-            export: ExportSelection::Opened(self.export),
-        }
+    pub fn game_target(&self) -> GameTarget {
+        self.with_folder(ExportSelection::Opened(Arc::clone(&self.folder)))
     }
 }
 
 /// A preview records whether the game had a manifest. One-shot operations can use an uninspected path.
 #[derive(Clone, Debug)]
-pub(super) enum ExportSelection {
-    Uninspected,
-    NoManifest,
+pub enum ExportSelection {
+    Uninspected(PathBuf),
+    NoManifest(PathBuf),
     Opened(Arc<OpenedExport>),
 }
 
 impl ExportSelection {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Uninspected(path) | Self::NoManifest(path) => path,
+            Self::Opened(export) => export.path(),
+        }
+    }
+
     fn inspect(path: &Path, progress: &impl ExtractProgress) -> Result<Self> {
         Ok(match super::inspect_export_with_progress(path, progress)? {
             Some(export) => Self::Opened(Arc::new(export)),
-            None => Self::NoManifest,
+            None => Self::NoManifest(path.to_owned()),
         })
     }
 
@@ -98,8 +108,8 @@ impl ExportSelection {
         open_dir: impl FnOnce() -> Result<Dir>,
     ) -> Result<Option<(&OpenedExport, Dir)>> {
         match self {
-            Self::Uninspected => Ok(None),
-            Self::NoManifest => {
+            Self::Uninspected(_) => Ok(None),
+            Self::NoManifest(_) => {
                 if storage::exists(&open_dir()?, super::directory::MANIFEST)? {
                     return Err(super::invalid(
                         "An export manifest appeared in the selected game folder. Refresh the folder and check again.",
@@ -137,29 +147,30 @@ impl ExportSelection {
 impl GameTarget {
     pub fn open(path: PathBuf) -> Self {
         Self {
-            path,
             update: None,
-            export: ExportSelection::Uninspected,
+            folder: ExportSelection::Uninspected(path),
         }
     }
 
     pub fn from_export(export: OpenedExport) -> Self {
         Self {
-            path: export.path().to_owned(),
             update: None,
-            export: ExportSelection::Opened(Arc::new(export)),
+            folder: ExportSelection::Opened(Arc::new(export)),
         }
     }
 
+    pub fn path(&self) -> &Path {
+        self.folder.path()
+    }
+
     pub fn opened_export(&self) -> Option<&OpenedExport> {
-        self.export.opened().map(Arc::as_ref)
+        self.folder.opened().map(Arc::as_ref)
     }
 
     pub fn export_target(&self) -> Option<ExportTarget> {
-        self.export.opened().map(|export| ExportTarget {
-            export: Arc::clone(export),
-            update: self.update,
-        })
+        self.folder
+            .opened()
+            .map(|export| self.with_folder(Arc::clone(export)))
     }
 
     /// Inspect a newly picked folder while preserving any earlier export selection.
@@ -172,7 +183,7 @@ impl GameTarget {
 
     /// Select the current copy on an explicit open or refresh, retaining the required update ID.
     pub fn rediscover_export(mut self, progress: &impl ExtractProgress) -> Result<Self> {
-        self.export = ExportSelection::inspect(&self.path, progress)?;
+        self.folder = ExportSelection::inspect(self.path(), progress)?;
         Ok(self)
     }
 
@@ -183,11 +194,14 @@ impl GameTarget {
     /// Resolve the destination once while retaining the export selected in the desktop app.
     pub fn with_update(mut self, id: ContentId, progress: &impl ExtractProgress) -> Result<Self> {
         crate::inventory::check_cancelled(progress)?;
-        self.path = self.path.canonicalize()?;
-        self.update = Some(id);
-        if let ExportSelection::Opened(export) = &mut self.export {
-            Arc::make_mut(export).bind_install_path(&self.path)?;
+        let resolved = self.path().canonicalize()?;
+        match &mut self.folder {
+            ExportSelection::Uninspected(path) | ExportSelection::NoManifest(path) => {
+                *path = resolved
+            }
+            ExportSelection::Opened(export) => Arc::make_mut(export).bind_install_path(resolved)?,
         }
+        self.update = Some(id);
         Ok(self)
     }
 
@@ -197,16 +211,16 @@ impl GameTarget {
     }
 
     fn selection_completion(&self, progress: &impl ExtractProgress) -> Result<Option<bool>> {
-        self.export.installation_completion(
-            || Ok(Dir::open_ambient_dir(&self.path, ambient_authority())?),
+        self.folder.installation_completion(
+            || Ok(Dir::open_ambient_dir(self.path(), ambient_authority())?),
             progress,
         )
     }
 
     /// Installing or re-exporting needs a complete copy. Recovery can use an incomplete one.
     pub fn validate_complete_export(&self, progress: &impl ExtractProgress) -> Result<()> {
-        self.export.require_complete(
-            || Ok(Dir::open_ambient_dir(&self.path, ambient_authority())?),
+        self.folder.require_complete(
+            || Ok(Dir::open_ambient_dir(self.path(), ambient_authority())?),
             progress,
         )
     }
@@ -216,7 +230,7 @@ impl GameTarget {
         layout: &Layout,
         progress: &impl ExtractProgress,
     ) -> Result<()> {
-        self.export.require_complete(|| layout.base_dir(), progress)
+        self.folder.require_complete(|| layout.base_dir(), progress)
     }
 
     /// Apply the confirmed plan to this target, with the selected export checked under the lock.
@@ -239,7 +253,7 @@ impl GameTarget {
         &self,
         progress: &impl ExtractProgress,
     ) -> Result<Option<InstallationStatus>> {
-        let status = super::merge::status(&self.path, self.update.as_ref(), progress)?;
+        let status = super::merge::status(self.path(), self.update.as_ref(), progress)?;
         if status.is_some() {
             self.validate_selection(progress)?;
         }
@@ -258,14 +272,14 @@ impl GameTarget {
         &mut self,
         progress: &impl ExtractProgress,
     ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
-        if matches!(self.export, ExportSelection::Uninspected) {
-            self.export = ExportSelection::inspect(&self.path, progress)?;
+        if matches!(self.folder, ExportSelection::Uninspected(_)) {
+            self.folder = ExportSelection::inspect(self.path(), progress)?;
         } else {
             self.validate_selection(progress)?;
         }
         let result = scan(self, progress, true)?;
         if let Some(complete) = self.selection_completion(progress)?
-            && let ExportSelection::Opened(export) = &mut self.export
+            && let ExportSelection::Opened(export) = &mut self.folder
         {
             Arc::make_mut(export).set_completion(complete);
         }
@@ -277,9 +291,9 @@ impl GameTarget {
     fn lock_for_recovery(&self, progress: &impl ExtractProgress) -> Result<Layout> {
         self.validate_selection(progress)?;
         if self.update.is_some() {
-            Layout::open_locked_existing(&self.path)
+            Layout::open_locked_existing(self.path())
         } else {
-            Layout::open_for_write(&self.path)
+            Layout::open_for_write(self.path())
         }
     }
 
@@ -317,10 +331,10 @@ fn scan(
     progress: &impl ExtractProgress,
     prepare_rollback: bool,
 ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
-    if let Some(report) = super::merge::status(&target.path, target.update.as_ref(), progress)? {
+    if let Some(report) = super::merge::status(target.path(), target.update.as_ref(), progress)? {
         return Ok((report, None));
     }
-    let layout = Layout::inspect(&target.path)?;
+    let layout = Layout::inspect(target.path())?;
     let base_dir = layout.original_base_dir()?;
     let metadata = storage::base_game_metadata(&base_dir)?;
     if let Some(id) = &target.update {
@@ -478,7 +492,7 @@ fn scan(
         report.base_version.clone(),
         active,
         previous,
-        target.export.clone(),
+        target.folder.clone(),
     ) {
         Ok(plan) => Ok((report, Some(plan))),
         Err(error) => {
