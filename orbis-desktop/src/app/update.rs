@@ -215,7 +215,7 @@ impl OrbisApp {
 
     fn check_update(&mut self) {
         self.update_target = UpdateTargetState::Unchecked;
-        let (Some(info), Some(base)) = (&self.package, self.base.target()) else {
+        let (Some(info), Some(base)) = (&self.package, self.base.target().cloned()) else {
             return;
         };
         let mode = self.mode;
@@ -273,7 +273,7 @@ mod tests {
         common::be32(&mut bytes, 0x1030, end); // PfsImageKey is truncated, PARAM.SFO is intact.
         let info = inspect(dir.path(), &bytes);
         let state = UpdateTargetState::Unchecked;
-        let picked = UpdateBase::Pick(Some(dir.path().to_owned()));
+        let picked = UpdateBase::picked(dir.path().to_owned());
         let controls = state.controls(&info, &picked);
         assert_eq!(controls.command(), UpdateCommand::Unavailable);
         let PackageGuidance::Settings {

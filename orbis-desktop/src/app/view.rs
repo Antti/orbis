@@ -305,11 +305,11 @@ impl OrbisApp {
                     self.update_target_changed();
                 }
                 ui.add_space(5.0);
-                if let UpdateBase::Pick(base) = &mut self.base
+                if matches!(self.base, UpdateBase::Pick(_))
                     && let Some(path) =
-                        folder_picker(ui, frame, "Extracted base game", base.as_deref())
+                        folder_picker(ui, frame, "Extracted base game", self.base.path())
                 {
-                    *base = Some(path);
+                    self.base = UpdateBase::picked(path);
                     self.update_target_changed();
                 }
                 if let Some(plan) = self.update_target.preview() {

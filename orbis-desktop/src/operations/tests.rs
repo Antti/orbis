@@ -407,6 +407,59 @@ fn automatic_export_verification_reports_corrupt_output_without_changing_sources
 }
 
 #[test]
+fn update_and_export_previews_require_refresh_when_a_plain_game_gains_a_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = common::base_game(temp.path());
+    let export = temp.path().join("export");
+    install::export_merged(&base, &export, SilentProgress).unwrap();
+    let manifest = export.join(".orbis-export.json");
+    let saved = temp.path().join("saved.json");
+    fs::rename(&manifest, &saved).unwrap();
+    let Outcome::GameStatus { target, .. } = run(
+        Operation::OpenFolder(install::GameTarget::open(export)),
+        &SilentProgress,
+    )
+    .unwrap() else {
+        panic!("expected a plain game");
+    };
+    fs::rename(saved, manifest).unwrap();
+    let pkg = package(temp.path());
+    let output = temp.path().join("copy");
+    let previews = |base: install::GameTarget| {
+        [
+            Operation::PreviewUpdate {
+                package: readable_update(&pkg),
+                base: base.clone(),
+                mode: install::InstallMode::Separate,
+            },
+            Operation::PreviewExport {
+                base,
+                output: output.clone(),
+                resume: false,
+            },
+        ]
+    };
+    for operation in previews(target.clone()) {
+        let error = run(operation, &SilentProgress).unwrap_err();
+        assert!(
+            error.details.contains("manifest appeared") && error.details.contains("Refresh"),
+            "{}",
+            error.details
+        );
+    }
+    assert!(!temp.path().join(".export.orbis-install").exists());
+    assert!(!output.exists());
+
+    let Outcome::ExportOpened(fresh) = run(Operation::OpenFolder(target), &SilentProgress).unwrap()
+    else {
+        panic!("refresh should discover the manifest");
+    };
+    for operation in previews(fresh.game_target()) {
+        run(operation, &SilentProgress).unwrap();
+    }
+}
+
+#[test]
 fn preview_errors_for_a_damaged_export_explain_how_to_retry() {
     let temp = tempfile::tempdir().unwrap();
     let base = common::base_game(temp.path());

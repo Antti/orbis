@@ -112,7 +112,7 @@ impl ExportSelection {
             Self::NoManifest(_) => {
                 if storage::exists(&open_dir()?, super::directory::MANIFEST)? {
                     return Err(super::invalid(
-                        "An export manifest appeared in the selected game folder. Refresh the folder and check again.",
+                        "An export manifest appeared in the selected game folder. Refresh the folder or choose it again.",
                     ));
                 }
                 Ok(None)
@@ -173,12 +173,16 @@ impl GameTarget {
             .map(|export| self.with_folder(Arc::clone(export)))
     }
 
-    /// Inspect a newly picked folder while preserving any earlier export selection.
+    /// Discover an uninspected folder once. A checked game stays a plain game until refresh.
     pub fn bind_export(self, progress: &impl ExtractProgress) -> Result<Self> {
-        if self.opened_export().is_some() {
-            return Ok(self);
+        match self.folder {
+            ExportSelection::Uninspected(_) => self.rediscover_export(progress),
+            ExportSelection::NoManifest(_) => {
+                self.validate_selection(progress)?;
+                Ok(self)
+            }
+            ExportSelection::Opened(_) => Ok(self),
         }
-        self.rediscover_export(progress)
     }
 
     /// Select the current copy on an explicit open or refresh, retaining the required update ID.

@@ -486,7 +486,7 @@ fn reopening_a_base_only_export_keeps_its_separate_update_and_rollback_accessibl
     let mut app = OrbisApp::default();
     app.open(pkg);
     finish(&mut app);
-    app.base = UpdateBase::Pick(Some(output.clone()));
+    app.base = UpdateBase::picked(output.clone());
     click(&mut app, "Check update");
     finish(&mut app);
     click(&mut app, "Install update");
@@ -563,7 +563,7 @@ fn picked_export_is_checked_from_update_preview_through_confirmation() {
     let mut app = OrbisApp::default();
     app.open(pkg);
     finish(&mut app);
-    app.base = UpdateBase::Pick(Some(selected.clone()));
+    app.base = UpdateBase::picked(selected.clone());
     click(&mut app, "Check update");
     finish(&mut app);
     assert!(app.update_target.preview().is_none());
@@ -589,6 +589,63 @@ fn picked_export_is_checked_from_update_preview_through_confirmation() {
     assert!(!temp.path().join(".export.orbis-install").exists());
     assert!(!temp.path().join("export-UPDATE").exists());
     click(&mut app, "Done");
+    click(&mut app, "Check update");
+    finish(&mut app);
+    click(&mut app, "Install update");
+    finish(&mut app);
+    assert_eq!(app.notice.as_ref().unwrap().title, "Update installed");
+}
+
+#[test]
+fn picked_export_stays_bound_while_unlocking_an_update() {
+    use crate::common;
+    use orbis_cli::{SilentProgress, install};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = common::base_game(temp.path());
+    let selected = temp.path().join("export");
+    let replacement = temp.path().join("replacement");
+    for folder in [&selected, &replacement] {
+        install::export_merged(&base, folder, SilentProgress).unwrap();
+    }
+    let pkg = temp.path().join("locked.pkg");
+    fs::write(
+        &pkg,
+        features::passcoded_pkg_with_entry(2, orbis_pkg::entry::EntryId::PfsImageKey),
+    )
+    .unwrap();
+    let mut app = OrbisApp::default();
+    app.open(pkg);
+    finish(&mut app);
+    app.base = UpdateBase::picked(selected.clone());
+    app.update_target_changed();
+    finish(&mut app);
+    assert!(matches!(
+        app.update_target,
+        UpdateTargetState::AwaitingPasscode
+    ));
+
+    fs::rename(&selected, temp.path().join("original")).unwrap();
+    fs::rename(replacement, &selected).unwrap();
+    app.passcode_input = String::from_utf8(features::PASSCODE.to_vec())
+        .unwrap()
+        .into();
+    click(&mut app, "Validate passcode");
+    finish(&mut app);
+    click(&mut app, "Check update");
+    finish(&mut app);
+    assert!(
+        app.update_target.preview().is_none(),
+        "preview accepted the replacement export"
+    );
+    let details = &app.notice.as_ref().unwrap().details;
+    assert!(details.contains("folder changed"), "{details}");
+    assert!(!temp.path().join(".export.orbis-install").exists());
+    assert!(!temp.path().join("export-UPDATE").exists());
+
+    click(&mut app, "Done");
+    app.base = UpdateBase::picked(selected);
+    app.update_target_changed();
     click(&mut app, "Check update");
     finish(&mut app);
     click(&mut app, "Install update");
@@ -1339,7 +1396,7 @@ fn choosing_a_different_base_rechecks_the_locked_package() {
     let mut app = OrbisApp::default();
     app.open(path);
     finish(&mut app);
-    app.base = UpdateBase::Pick(Some(wrong));
+    app.base = UpdateBase::picked(wrong);
     app.update_target_changed();
     finish(&mut app);
     assert_rejected_locked_update(&mut app, "does not match");
@@ -1353,7 +1410,7 @@ fn choosing_a_different_base_rechecks_the_locked_package() {
         );
     }
 
-    app.base = UpdateBase::Pick(Some(base));
+    app.base = UpdateBase::picked(base);
     app.update_target_changed();
     finish(&mut app);
     app.passcode_input = String::from_utf8(features::PASSCODE.to_vec())
@@ -1391,7 +1448,7 @@ fn locked_updates_check_the_active_version_in_either_open_order() {
         assert_rejected_locked_update(&mut app, &reason);
         app.open(path);
         finish(&mut app);
-        app.base = UpdateBase::Pick(Some(base));
+        app.base = UpdateBase::picked(base);
         app.update_target_changed();
         finish(&mut app);
         assert_rejected_locked_update(&mut app, &reason);
@@ -1413,7 +1470,7 @@ fn returning_to_a_locked_pkg_after_rollback_rechecks_the_active_version() {
     )
     .unwrap();
     let mut app = OrbisApp::default();
-    app.open_package(path, UpdateBase::Pick(Some(base.clone())));
+    app.open_package(path, UpdateBase::picked(base.clone()));
     finish(&mut app);
     assert_rejected_locked_update(&mut app, "01.12 is not newer than installed 01.12");
 
@@ -1455,7 +1512,7 @@ fn switching_install_modes_rechecks_a_locked_update_in_both_open_orders() {
         fs::write(&path, features::passcoded_pkg_with_entry(2, entry)).unwrap();
         for selection in [
             UpdateBase::Game(GameTarget::open(base.clone())),
-            UpdateBase::Pick(Some(base.clone())),
+            UpdateBase::picked(base.clone()),
         ] {
             let mut app = OrbisApp::default();
             app.open_package(path.clone(), selection);
@@ -1849,7 +1906,7 @@ fn locked_update_can_restore_or_recover_a_merged_target_without_the_pkg() {
         app.open(path.clone());
         finish(&mut app);
         fs::remove_file(&path).unwrap();
-        app.base = UpdateBase::Pick(Some(base.clone()));
+        app.base = UpdateBase::picked(base.clone());
         app.update_target_changed();
         finish(&mut app);
 

@@ -98,7 +98,7 @@ impl ExportSummary {
             // Preserve the repair diagnostic when the replacement itself is invalid.
             validate_manifest(manifest, progress).map_err(unreadable_manifest)?;
             return Err(invalid(
-                "The export inventory changed. Use Refresh on the Exported game screen to select the current copy.",
+                "The export inventory changed. Choose the folder again or use Refresh on the Exported game screen.",
             ));
         }
         Ok(())
@@ -274,10 +274,10 @@ fn check_export_identity(dir: &Dir, selected: &PinnedDirectory) -> Result<()> {
     match selected.matches(dir) {
         Ok(true) => Ok(()),
         Ok(false) => Err(invalid(
-            "The export folder changed. Use Refresh on the Exported game screen to select the current copy.",
+            "The export folder changed. Choose the folder again or use Refresh on the Exported game screen.",
         )),
         Err(error) => Err(invalid(format!(
-            "Cannot confirm the selected export folder ({error}). Use Refresh on the Exported game screen to select the current copy."
+            "Cannot confirm the selected export folder ({error}). Choose the folder again or use Refresh on the Exported game screen."
         ))),
     }
 }

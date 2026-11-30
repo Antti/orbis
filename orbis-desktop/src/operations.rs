@@ -223,7 +223,7 @@ impl OutputFolder {
 #[derive(Debug)]
 pub enum Outcome {
     Inspected(Box<PackageInfo>),
-    UpdateTarget(std::result::Result<(), install::InstallError>),
+    UpdateTarget(std::result::Result<install::GameTarget, install::InstallError>),
     Verified(Box<VerificationReport>),
     ExportPreview(Box<install::ExportPreview>),
     ExportOpened(install::ExportTarget),
@@ -432,7 +432,7 @@ fn preview_update(
     target.validate_complete_export(progress)?;
     let outcome = match package {
         UpdatePackage::Locked(update) => {
-            Outcome::UpdateTarget(update.check_target(target.path(), mode))
+            Outcome::UpdateTarget(update.check_target(target.path(), mode).map(|()| base))
         }
         UpdatePackage::Readable { source, .. } => {
             let pkg = source.open_filesystem(Some((target.path(), mode)), progress)?;

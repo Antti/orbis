@@ -53,7 +53,7 @@ impl Notice {
 }
 
 enum UpdateBase {
-    Pick(Option<PathBuf>),
+    Pick(Option<GameTarget>),
     Game(GameTarget),
 }
 
@@ -64,16 +64,18 @@ impl Default for UpdateBase {
 }
 
 impl UpdateBase {
-    fn path(&self) -> Option<&Path> {
-        match self {
-            Self::Pick(path) => path.as_deref(),
-            Self::Game(target) => Some(target.path()),
-        }
+    fn picked(path: PathBuf) -> Self {
+        Self::Pick(Some(GameTarget::open(path)))
     }
-    fn target(&self) -> Option<GameTarget> {
+
+    fn path(&self) -> Option<&Path> {
+        self.target().map(GameTarget::path)
+    }
+
+    fn target(&self) -> Option<&GameTarget> {
         match self {
-            Self::Pick(path) => path.clone().map(GameTarget::open),
-            Self::Game(target) => Some(target.clone()),
+            Self::Pick(target) => target.as_ref(),
+            Self::Game(target) => Some(target),
         }
     }
 }
@@ -260,11 +262,15 @@ impl OrbisApp {
                     self.update_target = UpdateTargetState::Unchecked;
                 }
             }
-            Ok(Outcome::UpdateTarget(result)) => {
-                self.update_target = match result {
-                    Ok(()) => UpdateTargetState::AwaitingPasscode,
-                    Err(error) => UpdateTargetState::Rejected(error),
+            Ok(Outcome::UpdateTarget(Ok(target))) => {
+                self.base = match self.base {
+                    UpdateBase::Pick(_) => UpdateBase::Pick(Some(target)),
+                    UpdateBase::Game(_) => UpdateBase::Game(target),
                 };
+                self.update_target = UpdateTargetState::AwaitingPasscode;
+            }
+            Ok(Outcome::UpdateTarget(Err(error))) => {
+                self.update_target = UpdateTargetState::Rejected(error);
             }
             Ok(Outcome::Verified(report)) => {
                 self.notice = Some(Notice {

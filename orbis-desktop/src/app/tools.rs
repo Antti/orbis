@@ -359,7 +359,7 @@ mod tests {
         app.open(path);
         finish(&mut app);
         assert!(app.folder.is_none());
-        app.base = UpdateBase::Pick(Some(base.clone()));
+        app.base = UpdateBase::picked(base.clone());
         click(&mut app, "Check update");
         finish(&mut app);
         click(&mut app, "Install update");
