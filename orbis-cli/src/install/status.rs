@@ -41,8 +41,8 @@ impl Drop for ReadLock {
 #[derive(Clone, Debug)]
 pub struct GameTarget {
     pub path: PathBuf,
-    update: Option<ContentId>,
-    export: ExportSelection,
+    pub(super) update: Option<ContentId>,
+    pub(super) export: ExportSelection,
 }
 
 /// An export open in the verifier, retaining the edition required for later game actions.
@@ -276,14 +276,11 @@ impl GameTarget {
     // in a replacement folder while trying to restore the selected edition.
     fn lock_for_recovery(&self, progress: &impl ExtractProgress) -> Result<Layout> {
         self.validate_selection(progress)?;
-        let layout = if self.update.is_some() {
+        if self.update.is_some() {
             Layout::open_locked_existing(&self.path)
         } else {
             Layout::open_for_write(&self.path)
-        }?;
-        self.export
-            .installation_completion(|| layout.base_dir(), progress)?;
-        Ok(layout)
+        }
     }
 
     pub fn restore_merged(&self, progress: &impl ExtractProgress) -> Result<()> {
@@ -292,12 +289,12 @@ impl GameTarget {
         if !super::merge::present(&location)? {
             return Err(super::invalid("this game has no merged update to restore"));
         }
-        super::merge::restore(&location, self.update.as_ref(), progress)
+        super::merge::restore(&location, self, progress)
     }
 
     pub fn recover(&self, progress: &impl ExtractProgress) -> Result<()> {
         let location = self.lock_for_recovery(progress)?;
-        super::merge::recover(&location, self.update.as_ref(), progress)?;
+        super::merge::recover(&location, self, progress)?;
         location.recover_transaction(progress)?;
         location.clean_uncommitted()
     }

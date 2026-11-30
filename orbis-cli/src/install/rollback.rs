@@ -89,7 +89,7 @@ pub fn rollback_with_progress<P: ExtractProgress>(base: &Path, progress: P) -> R
     let location = Layout::open_for_write(base)?;
     location.require_recovered()?;
     if merge::present(&location)? {
-        return merge::restore(&location, None, &progress);
+        return merge::restore(&location, &GameTarget::open(base.to_owned()), &progress);
     }
     rollback_separate(&location, None, &progress)
 }

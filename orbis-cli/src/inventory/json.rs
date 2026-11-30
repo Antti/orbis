@@ -6,7 +6,8 @@ use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Seek, Write};
 
-const READ_CHUNK: usize = 64 * 1024;
+const MIN_READ_CHUNK: u64 = 4 * 1024;
+const MAX_READ_CHUNK: u64 = 64 * 1024;
 pub(crate) const MAX_JSON: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn read_json<T: DeserializeOwned>(dir: &Dir, name: &str) -> Result<T> {
@@ -144,7 +145,7 @@ fn read_chunks(
     progress: &impl ExtractProgress,
     mut accept: impl FnMut(&[u8]) -> bool,
 ) -> Result<bool> {
-    let mut buffer = vec![0; size.clamp(1, READ_CHUNK as u64) as usize];
+    let mut buffer = vec![0; size.clamp(MIN_READ_CHUNK, MAX_READ_CHUNK) as usize];
     let mut total = 0;
     loop {
         check_cancelled(progress)?;
@@ -223,6 +224,42 @@ mod tests {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             Err(io::Error::from_raw_os_error(self.0))
         }
+    }
+
+    #[test]
+    fn a_manifest_that_grows_from_empty_is_read_and_confirmed_in_blocks() {
+        struct CountReads<'a> {
+            data: &'a [u8],
+            calls: usize,
+        }
+        impl Read for CountReads<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                self.data.read(buffer)
+            }
+        }
+
+        let mut json = b"true".to_vec();
+        json.resize(256 * 1024, b' ');
+        let reader = || CountReads {
+            data: &json,
+            calls: 0,
+        };
+        let mut first = reader();
+        let mut second = reader();
+        let mut contents = JsonContents::default();
+        assert!(
+            contents
+                .read::<bool>(&mut first, 0, &SilentProgress)
+                .unwrap()
+        );
+        assert!(contents.matches(&mut second, 0, &SilentProgress).unwrap());
+        assert_eq!(first.calls, second.calls);
+        assert!(
+            first.calls <= json.len() / 4096 + 1,
+            "{} reads",
+            first.calls
+        );
     }
 
     #[test]

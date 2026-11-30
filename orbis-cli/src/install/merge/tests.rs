@@ -3,6 +3,7 @@ use crate::test_support::*;
 use std::{
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 fn package(name: &str) -> Pkg<Vec<u8>> {
@@ -121,6 +122,109 @@ fn interrupted_apply_and_restore_recover_idempotently() {
         assert_eq!(snapshot(&base), original, "{point}");
         assert!(merge_status(&base).unwrap().is_none());
     }
+}
+
+struct DuringMergeScan<F> {
+    change: F,
+    scanning: AtomicBool,
+}
+
+impl<F: Fn() + Send + Sync> ExtractProgress for DuringMergeScan<F> {
+    fn phase(&self, phase: &str) {
+        self.scanning.store(
+            phase == "Checking merged files and backups",
+            Ordering::Relaxed,
+        );
+    }
+    fn bytes_processed(&self, _: u64) {
+        if self.scanning.swap(false, Ordering::Relaxed) {
+            (self.change)();
+        }
+    }
+}
+
+#[test]
+fn repairing_the_export_manifest_during_merge_checks_preserves_the_journal_and_game() {
+    for interrupted in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = base_game(tmp.path());
+        let copy = tmp.path().join("copy");
+        export_merged(&base, &copy, SilentProgress).unwrap();
+        merge(&base, "base.txt");
+        if interrupted {
+            FAIL_AT.with(|f| f.set(Some("restore-journal")));
+            assert!(catch_unwind(AssertUnwindSafe(|| super::super::rollback(&base))).is_err());
+        }
+        let journal = manager(&base).join(ACTIVE);
+        let pending = journal.join("pending.json");
+        let previous_journal = fs::read(&pending).ok();
+        assert_eq!(previous_journal.is_some(), interrupted);
+        let manifest = base.join(directory::MANIFEST);
+        fs::write(&manifest, b"{").unwrap();
+        let target = GameTarget::open(base.clone())
+            .rediscover_export(&SilentProgress)
+            .unwrap();
+        let repair = DuringMergeScan {
+            change: || {
+                fs::copy(copy.join(directory::MANIFEST), &manifest).unwrap();
+            },
+            scanning: AtomicBool::new(false),
+        };
+        let result = if interrupted {
+            target.recover(&repair)
+        } else {
+            target.restore_merged(&repair)
+        };
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("manifest changed"), "{error}");
+        assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"PATCH");
+        assert_eq!(
+            fs::read(journal.join("originals/base.txt")).unwrap(),
+            b"BASE"
+        );
+        assert_eq!(fs::read(&pending).ok(), previous_journal);
+
+        let refreshed = target.rediscover_export(&SilentProgress).unwrap();
+        if interrupted {
+            refreshed.recover(&SilentProgress)
+        } else {
+            refreshed.restore_merged(&SilentProgress)
+        }
+        .unwrap();
+        assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"BASE");
+        assert!(!journal.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_the_game_during_restore_preserves_both_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = base_game(tmp.path());
+    merge(&base, "base.txt");
+    let original = tmp.path().join("moved");
+    let replacement = base_game(&tmp.path().join("replacement"));
+    fs::write(replacement.join("base.txt"), b"OTHER").unwrap();
+    let target = GameTarget::open(base.clone())
+        .rediscover_export(&SilentProgress)
+        .unwrap();
+    let swap = DuringMergeScan {
+        change: || {
+            fs::rename(&base, &original).unwrap();
+            fs::rename(&replacement, &base).unwrap();
+        },
+        scanning: AtomicBool::new(false),
+    };
+    let error = target.restore_merged(&swap).unwrap_err();
+    assert!(error.to_string().contains("game folder changed"), "{error}");
+    assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"OTHER");
+    assert_eq!(fs::read(original.join("base.txt")).unwrap(), b"PATCH");
+    let journal = manager(&base).join(ACTIVE);
+    assert_eq!(
+        fs::read(journal.join("originals/base.txt")).unwrap(),
+        b"BASE"
+    );
+    assert!(!journal.join("pending.json").exists());
 }
 
 #[test]
