@@ -64,7 +64,7 @@ pub enum OpenPkgError {
     #[snafu(display("cannot inspect input file"))]
     Metadata { source: std::io::Error },
 
-    #[snafu(display("The selected PKG changed. Go back and browse the package again."))]
+    #[snafu(display("The selected PKG changed. Reopen the package to inspect it again."))]
     PackageChanged,
 
     #[snafu(display("failed to open file"))]
@@ -125,7 +125,7 @@ unsafe fn map_pkg(file: &std::fs::File) -> Result<MappedPackage, OpenPkgError> {
     orbis_pkg::Pkg::parse(raw).context(ParsePkgSnafu)
 }
 
-/// Pins the file that supplied a package listing between desktop operations.
+/// Pins the inspected file between desktop operations.
 /// The memory mapping itself is only needed while an operation is running.
 #[derive(Debug)]
 pub struct SelectedPackageFile {

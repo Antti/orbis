@@ -1,5 +1,7 @@
 //! Desktop operations use the same parser, extractor, and installer as the CLI.
-use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope, PkgExtractor, install};
+use orbis_cli::{
+    ExtractError, ExtractProgress, ExtractionScope, PkgExtractor, SelectedPackageFile, install,
+};
 use orbis_pkg::{
     EntryDataError, ParamSfoError,
     entry::EntryId,
@@ -16,7 +18,7 @@ use std::{
 mod contents;
 mod passcode;
 mod verification;
-pub use contents::{BrowsedPackage, PackageContents};
+pub use contents::{PackageContents, UnavailableLayer};
 pub use passcode::Passcode;
 pub use verification::VerificationReport;
 
@@ -24,7 +26,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Debug)]
 pub struct PackageInfo {
-    pub path: PathBuf,
+    file: Arc<SelectedPackageFile>,
     pub title: String,
     pub title_id: String,
     pub version: Option<String>,
@@ -41,22 +43,46 @@ pub struct PackageInfo {
     pub warnings: Vec<String>,
 }
 
+impl PackageInfo {
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    pub fn source(&self, passcode: Option<Arc<Passcode>>) -> PackageSource {
+        PackageSource {
+            file: self.file.clone(),
+            passcode,
+        }
+    }
+}
+
 /// A package file and the credential used to open it for this operation.
 #[derive(Clone, Debug)]
 pub struct PackageSource {
-    path: PathBuf,
+    file: Arc<SelectedPackageFile>,
     passcode: Option<Arc<Passcode>>,
 }
 
 impl PackageSource {
-    pub fn new(path: PathBuf, passcode: Option<Arc<Passcode>>) -> Self {
-        Self { path, passcode }
+    fn select(path: &Path) -> Result<Self> {
+        Ok(Self {
+            file: Arc::new(SelectedPackageFile::open(path)?),
+            passcode: None,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.file.path()
     }
 
     fn open(&self) -> Result<orbis_cli::MappedPackage> {
         // The selected input must stay unchanged during the operation. Orbis never writes to it.
-        let pkg = unsafe { orbis_cli::inspect_pkg(&self.path)? };
-        unlock(pkg, self.passcode.as_deref())
+        let mut pkg = unsafe { self.file.inspect()? };
+        if let Some(passcode) = &self.passcode {
+            pkg.load_passcode_with_diagnostics(passcode.bytes())?;
+        }
+        let _ = pkg.load_entry_keys();
+        Ok(pkg)
     }
 
     fn open_update(
@@ -75,17 +101,6 @@ impl PackageSource {
         }
         Ok(pkg)
     }
-}
-
-fn unlock(
-    mut pkg: orbis_cli::MappedPackage,
-    passcode: Option<&Passcode>,
-) -> Result<orbis_cli::MappedPackage> {
-    if let Some(passcode) = passcode {
-        pkg.load_passcode_with_diagnostics(passcode.bytes())?;
-    }
-    let _ = pkg.load_entry_keys();
-    Ok(pkg)
 }
 
 #[derive(Debug)]
@@ -115,6 +130,7 @@ pub struct UpdatePreview {
 
 #[derive(Debug)]
 pub enum Operation {
+    OpenPackage(PathBuf),
     Inspect(PackageSource),
     Browse(PackageSource),
     Verify {
@@ -135,7 +151,7 @@ pub enum Operation {
         resume: bool,
     },
     ExtractSelected {
-        package: Arc<BrowsedPackage>,
+        package: PackageSource,
         scope: ExtractionScope,
         paths: Vec<String>,
         output: PathBuf,
@@ -164,7 +180,7 @@ pub enum Operation {
 impl Operation {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Inspect(_) => "Reading package",
+            Self::OpenPackage(_) | Self::Inspect(_) => "Reading package",
             Self::Browse(_) => "Reading package contents",
             Self::Verify { .. } => "Verifying package",
             Self::PreviewExport { .. } => "Checking export",
@@ -190,11 +206,11 @@ impl Operation {
                 "Choose an original base with a managed separate update, or the base alone. Close the emulator. Resume checks existing files and preserves conflicts. Do not use an export until verification succeeds."
             }
             Self::Browse(_) => "Reopen the package and try browsing its contents again.",
-            Self::Inspect(_) => {
+            Self::OpenPackage(_) | Self::Inspect(_) => {
                 "Choose a PlayStation 4 PKG file. Other .pkg formats are not supported."
             }
             Self::ExtractSelected { .. } => {
-                "If the package changed, go back and browse it again. Choose a different destination if an existing file conflicts."
+                "If the package changed, use Open PKG to inspect it again. Choose a different destination if an existing file conflicts."
             }
             Self::Extract { .. } => {
                 "Completed files remain in the destination. To retry, select the same folder and enable Resume. Conflicting files are preserved; choose a new folder if needed."
@@ -349,6 +365,10 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             progress,
         )))),
         _ if progress.is_cancelled() => Err(ExtractError::Cancelled.into()),
+        Operation::OpenPackage(path) => {
+            let source = PackageSource::select(&path)?;
+            Ok(Outcome::Inspected(Box::new(inspect(&source)?)))
+        }
         Operation::Inspect(source) => Ok(Outcome::Inspected(Box::new(inspect(&source)?))),
         Operation::Browse(source) => {
             Ok(Outcome::Contents(PackageContents::read(source, progress)?))
@@ -497,12 +517,12 @@ fn export(preview: &install::ExportPreview, progress: &impl ExtractProgress) -> 
 }
 
 fn inspect(source: &PackageSource) -> Result<PackageInfo> {
-    let path = &source.path;
     let pkg = source.open()?;
     let header = pkg.header();
     let mut info = PackageInfo {
-        path: path.to_owned(),
-        title: path
+        file: source.file.clone(),
+        title: source
+            .path()
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()

@@ -119,7 +119,7 @@ impl OrbisApp {
             ui.label(heading("Install update", 21.0));
             path_label(ui, base.path(), "Game folder: ");
             if let Some(info) = &self.package {
-                path_label(ui, &info.path, "Selected PKG: ");
+                path_label(ui, info.path(), "Selected PKG: ");
             }
             ui.add_enabled_ui(idle, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -242,15 +242,12 @@ impl OrbisApp {
             detail(ui, "Region from ID", info.region.unwrap_or("Unknown"));
             detail(ui, "Metadata entries", &info.metadata_entries.to_string());
             detail(ui, "Integrity", self.verification.as_ref().map_or("Not checked", |r| r.title()));
-            detail(ui, "Package file", &info.path.display().to_string());
+            detail(ui, "Package file", &info.path().display().to_string());
             ui.label(muted(ui, "Region is inferred from the content ID. The system version is declared by the package; neither establishes emulator compatibility.").size(12.0));
             if let Some(error) = info.update.readiness.rejection() { ui.label(muted(ui, operations::Failure::from_error(error).details).size(12.0)); }
         });
         if browse {
-            self.start(Operation::Browse(PackageSource::new(
-                info.path.clone(),
-                self.passcode.clone(),
-            )));
+            self.start(Operation::Browse(info.source(self.passcode.clone())));
         }
     }
 
@@ -504,7 +501,7 @@ impl OrbisApp {
         let Some(package) = &self.package else {
             return;
         };
-        let source = PackageSource::new(package.path.clone(), self.passcode.clone());
+        let source = package.source(self.passcode.clone());
         ui.horizontal(|ui| {
             let caption = match self.action {
                 Action::Verify => "Verification does not write package data.",

@@ -66,7 +66,7 @@ pub(super) fn verify(
     let mut report = VerificationReport {
         schema_version: 1,
         report_type: "orbis-desktop-verification-summary",
-        package: source.path.to_string_lossy().into_owned(),
+        package: source.path().to_string_lossy().into_owned(),
         started_at_unix_seconds: SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()

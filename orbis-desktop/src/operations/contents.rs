@@ -1,11 +1,8 @@
-use super::{Failure, Operation, PackageSource, Passcode, Result, unlock};
-use orbis_cli::{
-    ExtractError, ExtractProgress, ExtractionScope, ListedItem, PkgExtractor, SelectedPackageFile,
-};
+use super::{Failure, Operation, PackageSource, Result};
+use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope, ListedItem, PkgExtractor};
 use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
-    sync::Arc,
 };
 
 #[derive(Debug)]
@@ -18,37 +15,55 @@ pub struct ContentPath {
 }
 
 #[derive(Debug)]
-pub struct BrowsedPackage {
-    pub file: SelectedPackageFile,
-    passcode: Option<Arc<Passcode>>,
-}
-
-impl BrowsedPackage {
-    pub(super) fn open(&self) -> Result<orbis_cli::MappedPackage> {
-        // As during package inspection, the input must stay unchanged during this operation.
-        unlock(unsafe { self.file.inspect()? }, self.passcode.as_deref())
-    }
+pub enum UnavailableLayer {
+    Metadata(String),
+    Filesystem(String),
 }
 
 #[derive(Debug)]
 pub struct PackageContents {
-    pub package: Arc<BrowsedPackage>,
+    pub package: PackageSource,
     pub items: Vec<ContentPath>,
-    pub filesystem_error: Option<String>,
+    pub unavailable: Option<UnavailableLayer>,
     // Paths (including parent folders) that would request conflicting outputs in the combined view.
     requires_layer: BTreeSet<String>,
 }
 
 impl PackageContents {
-    pub(super) fn read(source: PackageSource, progress: &impl ExtractProgress) -> Result<Self> {
-        let package = Arc::new(BrowsedPackage {
-            file: SelectedPackageFile::open(&source.path)?,
-            passcode: source.passcode,
-        });
+    pub(super) fn read(package: PackageSource, progress: &impl ExtractProgress) -> Result<Self> {
         let mut pkg = package.open()?;
+        let metadata = PkgExtractor::new(&pkg, progress, false)
+            .list_entries()
+            .map_err(|error| Failure::from_error(&error).details);
+        if progress.is_cancelled() {
+            return Err(ExtractError::Cancelled.into());
+        }
+        progress.phase("Reading game filesystem");
+        let filesystem: Result<Vec<ListedItem>> = (|| {
+            orbis_cli::prepare_filesystem(&mut pkg)?;
+            Ok(PkgExtractor::new(&pkg, progress, false).list_files()?)
+        })();
+        if progress.is_cancelled() {
+            return Err(ExtractError::Cancelled.into());
+        }
+        let filesystem = filesystem.map_err(|error| Failure::from_error(error.as_ref()).details);
+        let (entries, files, unavailable) = match (metadata, filesystem) {
+            (Ok(entries), Ok(files)) => (entries, files, None),
+            (Err(error), Ok(files)) => (Vec::new(), files, Some(UnavailableLayer::Metadata(error))),
+            (Ok(entries), Err(error)) => (
+                entries,
+                Vec::new(),
+                Some(UnavailableLayer::Filesystem(error)),
+            ),
+            (Err(metadata), Err(filesystem)) => {
+                return Err(
+                    format!("Package metadata: {metadata}\nGame filesystem: {filesystem}").into(),
+                );
+            }
+        };
         let mut directories = BTreeSet::new();
         let mut items = Vec::new();
-        for entry in PkgExtractor::new(&pkg, progress, false).list_entries()? {
+        for entry in entries {
             let Some(path) = entry.path else { continue };
             // The metadata table has no entries for parent directories.
             for (end, _) in path.match_indices('/') {
@@ -68,20 +83,10 @@ impl PackageContents {
         let mut listing = Self {
             package,
             items,
-            filesystem_error: None,
+            unavailable,
             requires_layer: BTreeSet::new(),
         };
-        progress.phase("Reading game filesystem");
-        let filesystem: Result<Vec<ListedItem>> = (|| {
-            orbis_cli::prepare_filesystem(&mut pkg)?;
-            Ok(PkgExtractor::new(&pkg, progress, false).list_files()?)
-        })();
-        match filesystem {
-            Ok(files) => listing.add_filesystem(files, progress)?,
-            Err(error) => {
-                listing.filesystem_error = Some(Failure::from_error(error.as_ref()).details)
-            }
-        }
+        listing.add_filesystem(files, progress)?;
         listing.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         if progress.is_cancelled() {
             return Err(ExtractError::Cancelled.into());
@@ -143,22 +148,28 @@ impl PackageContents {
         output: PathBuf,
     ) -> Option<Operation> {
         // An empty path list means "everything" to the extractor.
-        if paths.is_empty() || paths.iter().any(|p| !self.selectable(view, p)) {
-            return None;
+        let mut scope = None;
+        for path in paths {
+            if !self.selectable(view, path) {
+                return None;
+            }
+            let source = if view == ExtractionScope::All {
+                let index = self
+                    .items
+                    .binary_search_by(|item| item.path.cmp(path))
+                    .ok()?;
+                self.items[index].scope
+            } else {
+                view
+            };
+            scope = Some(match scope {
+                Some(previous) if previous != source => ExtractionScope::All,
+                _ => source,
+            });
         }
-        let scope = if view == ExtractionScope::All
-            && paths.iter().all(|p| {
-                self.items
-                    .binary_search_by(|item| item.path.cmp(p))
-                    .is_ok_and(|index| self.items[index].scope == ExtractionScope::Metadata)
-            }) {
-            ExtractionScope::Metadata
-        } else {
-            view
-        };
         Some(Operation::ExtractSelected {
             package: self.package.clone(),
-            scope,
+            scope: scope?,
             paths: paths.iter().cloned().collect(),
             output,
         })

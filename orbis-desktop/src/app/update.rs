@@ -1,5 +1,5 @@
 use super::{Action, OrbisApp, UpdateBase};
-use crate::operations::{self, Operation, PackageInfo, PackageSource, UpdatePackage};
+use crate::operations::{self, Operation, PackageInfo, UpdatePackage};
 use orbis_cli::install::{InstallError, InstallMode, InstallPlan, UpdateReadiness};
 
 enum UpdateStep<'a> {
@@ -221,7 +221,7 @@ impl OrbisApp {
         let mode = self.mode;
         let package = match info.update.readiness {
             UpdateReadiness::Ready(_) => UpdatePackage::Readable {
-                source: PackageSource::new(info.path.clone(), self.passcode.clone()),
+                source: info.source(self.passcode.clone()),
                 id: info.content_id,
             },
             UpdateReadiness::NeedsPasscode(update) => UpdatePackage::Locked(update),
@@ -258,7 +258,7 @@ mod tests {
     fn inspect(dir: &Path, bytes: &[u8]) -> Box<PackageInfo> {
         let path = dir.join("update.pkg");
         fs::write(&path, bytes).unwrap();
-        let operation = Operation::Inspect(PackageSource::new(path, None));
+        let operation = Operation::OpenPackage(path);
         let Outcome::Inspected(info) = operations::run(operation, &SilentProgress).unwrap() else {
             panic!("expected package inspection");
         };

@@ -49,7 +49,7 @@ fn passcodes_are_accepted_only_after_validation_and_cleared_for_another_package(
     // A rejected replacement does not discard the previous validated value.
     assert!(app.passcode.is_some());
     app.start(Operation::Verify {
-        source: PackageSource::new(path.clone(), app.passcode.clone()),
+        source: app.package.as_ref().unwrap().source(app.passcode.clone()),
         metadata_only: true,
     });
     finish(&mut app);
@@ -108,7 +108,7 @@ fn cancelled_verification_keeps_a_report_and_resets_the_worker() {
     app.open(path.clone());
     finish(&mut app);
     app.start(Operation::Verify {
-        source: PackageSource::new(path, app.passcode.clone()),
+        source: app.package.as_ref().unwrap().source(app.passcode.clone()),
         metadata_only: false,
     });
     app.job.as_ref().unwrap().cancel();
@@ -1621,7 +1621,7 @@ fn update_with_locked_metadata_requires_a_passcode_even_with_readable_sfo() {
     let error = operations::run(
         Operation::PreviewUpdate {
             package: operations::UpdatePackage::Readable {
-                source: PackageSource::new(path.clone(), None),
+                source: app.package.as_ref().unwrap().source(None),
                 id: app.package.as_ref().unwrap().content_id,
             },
             base: GameTarget::open(base.clone()),
@@ -1921,7 +1921,7 @@ fn locked_update_can_restore_or_recover_a_merged_target_without_the_pkg() {
         assert!(install::merge_status(&base).unwrap().is_none());
         assert!(!base.join("new.txt").exists());
         click(&mut app, "Back");
-        assert_eq!(app.package.as_ref().unwrap().path, path);
+        assert_eq!(app.package.as_ref().unwrap().path(), path);
     }
 }
 
@@ -1947,7 +1947,7 @@ fn back_from_a_merged_target_waits_for_an_explicit_update_check() {
     finish(&mut app);
     click(&mut app, "Back");
     assert!(app.folder.is_none() && app.job.is_none() && app.update_target.preview().is_none());
-    assert_eq!(app.package.as_ref().unwrap().path, path);
+    assert_eq!(app.package.as_ref().unwrap().path(), path);
     assert_eq!(app.base.path(), Some(base.as_path()));
     click(&mut app, "Check update");
     finish(&mut app);

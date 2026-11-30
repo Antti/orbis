@@ -1,5 +1,5 @@
 use crate::{
-    operations::{self, Operation, Outcome, OutputFolder, PackageInfo, PackageSource, human_size},
+    operations::{self, Operation, Outcome, OutputFolder, PackageInfo, human_size},
     worker::{Details, Job},
 };
 use eframe::egui;
@@ -154,7 +154,7 @@ impl OrbisApp {
 
     fn open_package(&mut self, path: PathBuf, base: UpdateBase) {
         self.reset_package(base);
-        self.start(Operation::Inspect(PackageSource::new(path, None)));
+        self.start(Operation::OpenPackage(path));
     }
 
     fn start(&mut self, operation: Operation) {
@@ -251,7 +251,7 @@ impl OrbisApp {
                         Action::Extract
                     };
                     self.folder_name = operations::suggested_folder(&info);
-                    self.parent = info.path.parent().map(PathBuf::from);
+                    self.parent = info.path().parent().map(PathBuf::from);
                 } else if self.action == Action::Update
                     && !info.update.readiness.has_update_metadata()
                 {

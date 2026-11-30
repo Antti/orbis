@@ -122,7 +122,6 @@ impl OrbisApp {
 
     fn refresh_package(&mut self) {
         if let Some(info) = &self.package {
-            let path = info.path.clone();
             self.verification = None;
             self.update_target.discard_preview();
             self.refreshing_package = true;
@@ -130,7 +129,7 @@ impl OrbisApp {
                 .pending_passcode
                 .clone()
                 .or_else(|| self.passcode.clone());
-            self.start(Operation::Inspect(PackageSource::new(path, passcode)));
+            self.start(Operation::Inspect(info.source(passcode)));
         }
     }
 

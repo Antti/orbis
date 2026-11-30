@@ -1,5 +1,8 @@
 use super::{Operation, egui, human_size};
-use crate::{operations::PackageContents, theme};
+use crate::{
+    operations::{PackageContents, UnavailableLayer},
+    theme,
+};
 use orbis_cli::ExtractionScope;
 use std::collections::BTreeSet;
 
@@ -93,13 +96,22 @@ impl ContentsBrowser {
         if back {
             return true;
         }
-        super::view::path_label(ui, self.contents.package.file.path(), "");
-        if let Some(error) = &self.contents.filesystem_error {
-            super::view::warning(
-                ui,
-                "Game filesystem unavailable. Showing package metadata only.",
-            );
-            egui::CollapsingHeader::new("Filesystem error").show(ui, |ui| {
+        super::view::path_label(ui, self.contents.package.path(), "");
+        if let Some(unavailable) = &self.contents.unavailable {
+            let (warning, title, error) = match unavailable {
+                UnavailableLayer::Metadata(error) => (
+                    "Package metadata unavailable. Showing game files only.",
+                    "Metadata error",
+                    error,
+                ),
+                UnavailableLayer::Filesystem(error) => (
+                    "Game filesystem unavailable. Showing package metadata only.",
+                    "Filesystem error",
+                    error,
+                ),
+            };
+            super::view::warning(ui, warning);
+            egui::CollapsingHeader::new(title).show(ui, |ui| {
                 ui.label(error);
             });
         }
@@ -217,7 +229,7 @@ mod tests {
             tests::{click, finish, frame},
         },
         common, features,
-        operations::{self, Outcome, OutputFolder, PackageSource},
+        operations::{self, Outcome, OutputFolder},
     };
     use orbis_cli::SilentProgress;
     use std::{fs, path::Path};
@@ -237,6 +249,50 @@ mod tests {
         finish(&mut app);
         assert!(app.contents.is_some());
         app
+    }
+
+    #[test]
+    fn browsing_a_replaced_package_requires_a_fresh_inspection() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        fs::write(&path, features::signed_pkg()).unwrap();
+        let mut app = OrbisApp::new(&egui::Context::default(), Some(path.clone()));
+        finish(&mut app);
+        app.start(Operation::Verify {
+            source: app.package.as_ref().unwrap().source(None),
+            metadata_only: true,
+        });
+        finish(&mut app);
+        assert!(app.verification.is_some());
+        click(&mut app, "Done");
+
+        fs::rename(&path, temp.path().join("original.pkg")).unwrap();
+        fs::write(&path, common::update("02.00", "replacement.txt", b"new")).unwrap();
+        click(&mut app, "Browse contents…");
+        finish(&mut app);
+        assert!(app.contents.is_none());
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .details
+                .contains("selected PKG changed")
+        );
+
+        app.open(path);
+        finish(&mut app);
+        assert!(app.verification.is_none());
+        assert_eq!(
+            app.package.as_ref().unwrap().version.as_deref(),
+            Some("02.00")
+        );
+        click(&mut app, "Browse contents…");
+        finish(&mut app);
+        click(&mut app, "replacement.txt");
+        let output = temp.path().join("files");
+        app.start(extraction(&app, &output).unwrap());
+        finish(&mut app);
+        assert_eq!(fs::read(output.join("replacement.txt")).unwrap(), b"new");
     }
 
     #[test]
@@ -290,7 +346,7 @@ mod tests {
         click(&mut app, "Done");
         click(&mut app, "Back to package");
         assert!(app.contents.is_none());
-        assert_eq!(app.package.as_ref().unwrap().path, path);
+        assert_eq!(app.package.as_ref().unwrap().path(), path);
     }
 
     #[test]
@@ -333,6 +389,49 @@ mod tests {
         app.open(path);
         assert!(app.contents.is_none());
         finish(&mut app);
+    }
+
+    fn pkg_with_unlistable_metadata() -> Vec<u8> {
+        let mut bytes = features::signed_pkg();
+        // The unknown entry needs a name from the encrypted entry-name table.
+        common::be32(&mut bytes, 0x1000, 0xdeadbeef);
+        common::be32(&mut bytes, 0x1000 + 5 * 32 + 8, 1 << 31);
+        bytes
+    }
+
+    #[test]
+    fn game_files_can_be_browsed_and_extracted_when_metadata_cannot_be_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        fs::write(&path, pkg_with_unlistable_metadata()).unwrap();
+        let mut app = open_browser(&path);
+        let tree = frame(&mut app, Default::default());
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            node.value()
+                .is_some_and(|text| text.contains("Showing game files only"))
+        }));
+        click(&mut app, "hello.txt");
+        let output = temp.path().join("files");
+        app.start(extraction(&app, &output).unwrap());
+        finish(&mut app);
+        assert_eq!(fs::read(output.join("hello.txt")).unwrap(), b"hello");
+        assert!(!output.join("sce_sys").exists());
+    }
+
+    #[test]
+    fn browsing_reports_both_errors_when_neither_layer_can_be_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        let mut bytes = pkg_with_unlistable_metadata();
+        bytes.pop();
+        fs::write(&path, bytes).unwrap();
+        let mut app = OrbisApp::new(&egui::Context::default(), Some(path));
+        finish(&mut app);
+        click(&mut app, "Browse contents…");
+        finish(&mut app);
+        assert!(app.contents.is_none());
+        let details = &app.notice.as_ref().unwrap().details;
+        assert!(details.contains("Package metadata:") && details.contains("Game filesystem:"));
     }
 
     #[test]
@@ -397,11 +496,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("game.pkg");
         fs::write(&path, features::signed_pkg()).unwrap();
-        let error = operations::run(
-            Operation::Browse(PackageSource::new(path, None)),
-            &CancelOnFilesystem::default(),
-        )
-        .unwrap_err();
+        let mut app = OrbisApp::new(&egui::Context::default(), Some(path));
+        finish(&mut app);
+        let operation = Operation::Browse(app.package.unwrap().source(None));
+        let error = operations::run(operation, &CancelOnFilesystem::default()).unwrap_err();
         assert!(error.cancelled);
     }
 }
