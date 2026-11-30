@@ -72,17 +72,53 @@ impl ExportTarget {
 
 /// A preview records whether the game had a manifest. One-shot operations can use an uninspected path.
 #[derive(Clone, Debug)]
-enum ExportSelection {
+pub(super) enum ExportSelection {
     Uninspected,
     NoManifest,
     Opened(Arc<OpenedExport>),
 }
 
 impl ExportSelection {
+    fn inspect(path: &Path, progress: &impl ExtractProgress) -> Result<Self> {
+        Ok(match super::inspect_export_with_progress(path, progress)? {
+            Some(export) => Self::Opened(Arc::new(export)),
+            None => Self::NoManifest,
+        })
+    }
+
     fn opened(&self) -> Option<&Arc<OpenedExport>> {
         match self {
             Self::Opened(export) => Some(export),
             _ => None,
+        }
+    }
+
+    fn open_selected(
+        &self,
+        open_dir: impl FnOnce() -> Result<Dir>,
+    ) -> Result<Option<(&OpenedExport, Dir)>> {
+        match self {
+            Self::Uninspected => Ok(None),
+            Self::NoManifest => {
+                if storage::exists(&open_dir()?, super::directory::MANIFEST)? {
+                    return Err(super::invalid(
+                        "An export manifest appeared in the selected game folder. Refresh the folder and check again.",
+                    ));
+                }
+                Ok(None)
+            }
+            Self::Opened(export) => Ok(Some((export, open_dir()?))),
+        }
+    }
+
+    pub(super) fn installation_completion(
+        &self,
+        open_dir: impl FnOnce() -> Result<Dir>,
+        progress: &impl ExtractProgress,
+    ) -> Result<Option<bool>> {
+        match self.open_selected(open_dir)? {
+            Some((export, dir)) => export.installation_completion(&dir, progress),
+            None => Ok(None),
         }
     }
 
@@ -91,18 +127,8 @@ impl ExportSelection {
         open_dir: impl FnOnce() -> Result<Dir>,
         progress: &impl ExtractProgress,
     ) -> Result<()> {
-        match self {
-            Self::Uninspected => {}
-            Self::NoManifest => {
-                if storage::exists(&open_dir()?, super::directory::MANIFEST)? {
-                    return Err(super::invalid(
-                        "An export manifest appeared in the selected game folder. Check the preview again.",
-                    ));
-                }
-            }
-            Self::Opened(export) => {
-                export.require_complete(&open_dir()?, progress)?;
-            }
+        if let Some((export, dir)) = self.open_selected(open_dir)? {
+            export.require_complete(&dir, progress)?;
         }
         Ok(())
     }
@@ -146,10 +172,7 @@ impl GameTarget {
 
     /// Select the current copy on an explicit open or refresh, retaining the required update ID.
     pub fn rediscover_export(mut self, progress: &impl ExtractProgress) -> Result<Self> {
-        self.export = match super::inspect_export_with_progress(&self.path, progress)? {
-            Some(export) => ExportSelection::Opened(Arc::new(export)),
-            None => ExportSelection::NoManifest,
-        };
+        self.export = ExportSelection::inspect(&self.path, progress)?;
         Ok(self)
     }
 
@@ -174,11 +197,10 @@ impl GameTarget {
     }
 
     fn selection_completion(&self, progress: &impl ExtractProgress) -> Result<Option<bool>> {
-        if let Some(export) = self.opened_export() {
-            let dir = Dir::open_ambient_dir(&self.path, ambient_authority())?;
-            return export.installation_completion(&dir, progress);
-        }
-        Ok(None)
+        self.export.installation_completion(
+            || Ok(Dir::open_ambient_dir(&self.path, ambient_authority())?),
+            progress,
+        )
     }
 
     /// Installing or re-exporting needs a complete copy. Recovery can use an incomplete one.
@@ -236,7 +258,11 @@ impl GameTarget {
         &mut self,
         progress: &impl ExtractProgress,
     ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
-        self.validate_selection(progress)?;
+        if matches!(self.export, ExportSelection::Uninspected) {
+            self.export = ExportSelection::inspect(&self.path, progress)?;
+        } else {
+            self.validate_selection(progress)?;
+        }
         let result = scan(self, progress, true)?;
         if let Some(complete) = self.selection_completion(progress)?
             && let ExportSelection::Opened(export) = &mut self.export
@@ -255,9 +281,8 @@ impl GameTarget {
         } else {
             Layout::open_for_write(&self.path)
         }?;
-        if let Some(export) = self.opened_export() {
-            export.installation_completion(&layout.base_dir()?, progress)?;
-        }
+        self.export
+            .installation_completion(|| layout.base_dir(), progress)?;
         Ok(layout)
     }
 
@@ -287,7 +312,7 @@ pub fn status_with_rollback(
     base: &Path,
     progress: impl ExtractProgress,
 ) -> Result<(InstallationStatus, Option<SeparateRollback>)> {
-    scan(&GameTarget::open(base.to_owned()), &progress, true)
+    GameTarget::open(base.to_owned()).refresh_status(&progress)
 }
 
 fn scan(
@@ -456,7 +481,7 @@ fn scan(
         report.base_version.clone(),
         active,
         previous,
-        target.export.opened().cloned(),
+        target.export.clone(),
     ) {
         Ok(plan) => Ok((report, Some(plan))),
         Err(error) => {

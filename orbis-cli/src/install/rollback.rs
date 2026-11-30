@@ -1,4 +1,4 @@
-use super::{storage::RollbackTarget, *};
+use super::{status::ExportSelection, storage::RollbackTarget, *};
 use crate::fs_output::directory_identity;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub struct SeparateRollback {
     base_version: String,
     active: VerifiedUpdate,
     previous: Option<VerifiedUpdate>,
-    export: Option<std::sync::Arc<OpenedExport>>,
+    export: ExportSelection,
 }
 
 impl SeparateRollback {
@@ -36,7 +36,7 @@ impl SeparateRollback {
         base_version: String,
         active: VerifiedUpdate,
         previous: Option<Manifest>,
-        export: Option<std::sync::Arc<OpenedExport>>,
+        export: ExportSelection,
     ) -> Result<Self> {
         Ok(Self {
             base_path: layout.parent_path.join(&layout.base),
@@ -137,9 +137,9 @@ fn rollback_separate(
                 "The installation needs attention. Refresh the game folder to review its status.",
             ));
         }
-        if let Some(export) = &expected.export {
-            export.installation_completion(&location.base_dir()?, progress)?;
-        }
+        expected
+            .export
+            .installation_completion(|| location.base_dir(), progress)?;
     }
     if progress.is_cancelled() {
         return Err(ExtractError::Cancelled.into());

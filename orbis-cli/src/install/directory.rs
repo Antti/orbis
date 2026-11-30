@@ -163,16 +163,13 @@ impl OpenedExport {
                 || reopen_export(&self.path, self.identity),
                 |read| validate_manifest(&read?, progress),
             )?;
-            match read {
-                Ok(_) => {}
-                Err(error) if error.is_cancelled() => return Err(error),
-                Err(InstallError::Io { source })
-                    if source.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Ok(None),
-            }
-            return Err(invalid(
-                "The export manifest changed. Use Refresh on the Exported game screen before checking installation status again.",
-            ));
+            return match read {
+                Ok(()) => Err(invalid(
+                    "The export manifest changed. Use Refresh on the Exported game screen before checking installation status again.",
+                )),
+                Err(error) if error.is_cancelled() => Err(error),
+                Err(_) => Ok(None),
+            };
         }
         Ok(Some(self.selected_manifest(dir, progress)?.complete))
     }

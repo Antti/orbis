@@ -4,7 +4,7 @@ use crate::fs_output::file_identity;
 use crate::{ExtractProgress, SilentProgress};
 use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 use serde::{Serialize, de::DeserializeOwned};
-use std::io::{Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 
 const READ_CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_JSON: u64 = 64 * 1024 * 1024;
@@ -16,7 +16,7 @@ pub(crate) fn read_json<T: DeserializeOwned>(dir: &Dir, name: &str) -> Result<T>
 pub(crate) struct JsonFile {
     file: File,
     metadata: Metadata,
-    data: Vec<u8>,
+    contents: JsonContents,
     #[cfg(windows)]
     change_time: Option<i64>,
 }
@@ -33,7 +33,7 @@ impl JsonFile {
             change_time: change_time(&file),
             file,
             metadata,
-            data: Vec::new(),
+            contents: JsonContents::default(),
         })
     }
 
@@ -41,27 +41,8 @@ impl JsonFile {
         &mut self,
         progress: &impl ExtractProgress,
     ) -> Result<T> {
-        if self.metadata.len() > MAX_JSON {
-            return Err(InventoryError::ManifestTooLarge);
-        }
-        progress.bytes_total(self.metadata.len());
-        let mut file = (&mut self.file).take(MAX_JSON + 1);
-        loop {
-            check_cancelled(progress)?;
-            let read = file
-                .by_ref()
-                .take(READ_CHUNK as u64)
-                .read_to_end(&mut self.data)? as u64;
-            if self.data.len() as u64 > MAX_JSON {
-                return Err(InventoryError::ManifestTooLarge);
-            }
-            progress.bytes_processed(read);
-            if read < READ_CHUNK as u64 {
-                break;
-            }
-        }
-        check_cancelled(progress)?;
-        Ok(serde_json::from_slice(&self.data)?)
+        self.contents
+            .read(&mut self.file, self.metadata.len(), progress)
     }
 
     // A sync can preserve mtime, and portable filesystems can have coarse or
@@ -73,18 +54,8 @@ impl JsonFile {
             return Ok(true);
         }
         self.file.rewind()?;
-        let mut buffer = vec![0; self.data.len().clamp(1, READ_CHUNK)];
-        for expected in self.data.chunks(buffer.len()) {
-            check_cancelled(progress)?;
-            let chunk = &mut buffer[..expected.len()];
-            match self.file.read_exact(chunk) {
-                Ok(()) if chunk == expected => {}
-                Ok(()) => return Ok(false),
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(self.file.read(&mut buffer[..1])? == 0)
+        self.contents
+            .matches(&mut self.file, self.metadata.len(), progress)
     }
 
     pub(crate) fn still_current(&self, dir: &Dir, name: &str) -> Result<bool> {
@@ -105,6 +76,91 @@ impl JsonFile {
         Ok(file_identity(&current.file)? == file_identity(&self.file)?
             && current.metadata.len() == self.metadata.len()
             && current.metadata.modified()? == self.metadata.modified()?)
+    }
+}
+
+/// A failed read observes a byte prefix and its terminal I/O error. Confirmation
+/// must reproduce both before recovery can treat the manifest as damaged.
+#[derive(Default)]
+struct JsonContents {
+    bytes: Vec<u8>,
+    read_error: Option<(io::ErrorKind, Option<i32>)>,
+}
+
+impl JsonContents {
+    fn read<T: DeserializeOwned>(
+        &mut self,
+        reader: impl Read,
+        size: u64,
+        progress: &impl ExtractProgress,
+    ) -> Result<T> {
+        if size > MAX_JSON {
+            return Err(InventoryError::ManifestTooLarge);
+        }
+        progress.bytes_total(size);
+        read_chunks(reader, size, progress, |chunk| {
+            self.bytes.extend_from_slice(chunk);
+            progress.bytes_processed(chunk.len() as u64);
+            true
+        })
+        .inspect_err(|error| {
+            if let InventoryError::Io { source } = error {
+                self.read_error = Some((source.kind(), source.raw_os_error()));
+            }
+        })?;
+        Ok(serde_json::from_slice(&self.bytes)?)
+    }
+
+    fn matches(
+        &self,
+        reader: impl Read,
+        size: u64,
+        progress: &impl ExtractProgress,
+    ) -> Result<bool> {
+        let mut remaining = self.bytes.as_slice();
+        let result = read_chunks(reader, size, progress, |chunk| {
+            if let Some(rest) = remaining.strip_prefix(chunk) {
+                remaining = rest;
+                true
+            } else {
+                false
+            }
+        });
+        let same_end = match (result, self.read_error) {
+            (Err(InventoryError::Io { source }), Some(expected)) => {
+                (source.kind(), source.raw_os_error()) == expected
+            }
+            (result, expected_error) => result? && expected_error.is_none(),
+        };
+        Ok(same_end && remaining.is_empty())
+    }
+}
+
+/// Both passes use the same request size because a device can reject an entire
+/// request when only part of its range is unreadable.
+fn read_chunks(
+    mut reader: impl Read,
+    size: u64,
+    progress: &impl ExtractProgress,
+    mut accept: impl FnMut(&[u8]) -> bool,
+) -> Result<bool> {
+    let mut buffer = vec![0; size.clamp(1, READ_CHUNK as u64) as usize];
+    let mut total = 0;
+    loop {
+        check_cancelled(progress)?;
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(true),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        total += count as u64;
+        if total > MAX_JSON {
+            return Err(InventoryError::ManifestTooLarge);
+        }
+        if !accept(&buffer[..count]) {
+            return Ok(false);
+        }
     }
 }
 
@@ -155,4 +211,44 @@ pub(crate) fn sync_dir(dir: &Dir) -> Result<()> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ReadFault(i32);
+
+    impl Read for ReadFault {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(self.0))
+        }
+    }
+
+    #[test]
+    fn a_failed_read_matches_only_the_same_prefix_and_error() {
+        let mut contents = JsonContents::default();
+        let prefix = b"partial".as_slice();
+        let size = 16;
+        let error = contents
+            .read::<serde_json::Value>(prefix.chain(ReadFault(5)), size, &SilentProgress)
+            .unwrap_err();
+        assert!(matches!(error, InventoryError::Io { source } if source.raw_os_error() == Some(5)));
+
+        for (other_prefix, code, same) in [
+            (prefix, 5, true),
+            (prefix, 6, false),
+            (b"changed", 5, false),
+            (b"part", 5, false),
+            (b"partial!", 5, false),
+        ] {
+            assert_eq!(
+                contents
+                    .matches(other_prefix.chain(ReadFault(code)), size, &SilentProgress)
+                    .unwrap(),
+                same
+            );
+        }
+        assert!(!contents.matches(prefix, size, &SilentProgress).unwrap());
+    }
 }

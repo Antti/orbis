@@ -514,6 +514,38 @@ fn incomplete_export_stops_a_confirmed_copy_or_update() {
 }
 
 #[test]
+#[cfg(windows)]
+fn a_manifest_that_opens_but_cannot_be_read_still_allows_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base_game(temp.path()), &output, SilentProgress).unwrap();
+    install_update(&output, "base.txt", b"PATCH");
+    let path = output.join(install::directory::MANIFEST);
+    let locked = fs::File::open(&path).unwrap();
+    // Windows byte-range locks allow opening the file but reject reads on other handles.
+    fs2::FileExt::try_lock_exclusive(&locked).unwrap();
+    let opened = install::inspect_export(&output).unwrap().unwrap();
+    assert!(matches!(
+        opened.summary(),
+        Err(install::InstallError::Io { .. })
+    ));
+    let target = GameTarget::from_export(opened);
+    let (_, plan) = target.status_with_rollback(&SilentProgress).unwrap();
+    plan.unwrap().apply(&output, SilentProgress).unwrap();
+    assert!(!temp.path().join("export-UPDATE").exists());
+
+    drop(locked);
+    assert!(target.status_with_rollback(&SilentProgress).is_err());
+    assert!(
+        install::inspect_export(&output)
+            .unwrap()
+            .unwrap()
+            .summary()
+            .is_ok()
+    );
+}
+
+#[test]
 fn repairing_a_damaged_manifest_during_rollback_keeps_the_active_update() {
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("export");

@@ -283,6 +283,37 @@ fn confirmed_rollback_rejects_a_redirected_game_folder_symlink() {
 }
 
 #[test]
+fn rollback_preserves_the_update_and_restore_point_when_a_manifest_appears() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = base_game(tmp.path());
+    let previous = package("01.09", "update.txt");
+    let current = package("01.12", "update.txt");
+    install(&previous, &base, SilentProgress).unwrap();
+    install(&current, &base, SilentProgress).unwrap();
+    let target = GameTarget::open(base.clone())
+        .rediscover_export(&SilentProgress)
+        .unwrap();
+    let (_, selected_offer) = target.status_with_rollback(&SilentProgress).unwrap();
+    let (_, path_offer) = status_with_rollback(&base, SilentProgress).unwrap();
+    fs::write(base.join(directory::MANIFEST), b"{").unwrap();
+
+    for offer in [selected_offer, path_offer] {
+        let error = offer.unwrap().apply(&base, SilentProgress).unwrap_err();
+        assert!(
+            error.to_string().contains("export manifest appeared"),
+            "{error}"
+        );
+    }
+    assert_eq!(version(&base), "01.12");
+    let refreshed = target.rediscover_export(&SilentProgress).unwrap();
+    let (status, offer) = refreshed.status_with_rollback(&SilentProgress).unwrap();
+    assert_eq!(status.rollback_version.as_deref(), Some("01.09"));
+    assert!(!status.pending_recovery);
+    offer.unwrap().apply(&base, SilentProgress).unwrap();
+    assert_eq!(version(&base), "01.09");
+}
+
+#[test]
 fn confirmed_rollback_rejects_a_replacement_game_directory_at_the_same_path() {
     let tmp = tempfile::tempdir().unwrap();
     let base = base_game(tmp.path());
