@@ -110,6 +110,48 @@ fn pad_export_manifest(folder: &Path) -> u64 {
 }
 
 #[test]
+fn recreated_export_requires_a_fresh_selection_on_configured_external_filesystem() {
+    let local = tempfile::tempdir().unwrap();
+    let volume = std::env::var_os("ORBIS_TEST_EXPORT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local.path().to_owned());
+    let work = tempfile::tempdir_in(volume).unwrap();
+    let selected = work.path().join("game");
+    let base = base_game(local.path());
+    let restore_copy = || resume_export(&base, &selected, SilentProgress).unwrap();
+    restore_copy();
+    let manifest_path = selected.join(install::directory::MANIFEST);
+    let original_manifest = fs::read(&manifest_path).unwrap();
+    let target = GameTarget::open(selected.clone())
+        .bind_export(&SilentProgress)
+        .unwrap();
+    let pkg = Pkg::new(update("01.09", "base.txt", b"PATCH")).unwrap();
+    let plan = install::plan(&pkg, &selected).unwrap();
+
+    // A delete-pending directory on Windows may keep its old name until the
+    // last handle closes. Move it aside first so the displayed name is free.
+    let removed = work.path().join("removed-original");
+    fs::rename(&selected, &removed).unwrap();
+    fs::remove_dir_all(removed).unwrap();
+    restore_copy();
+    assert_eq!(fs::read(manifest_path).unwrap(), original_manifest);
+
+    let error = target
+        .apply_update(&pkg, &plan, SilentProgress)
+        .unwrap_err();
+    assert!(error.to_string().contains("Refresh"), "{error}");
+    assert!(!work.path().join(".game.orbis-install").exists());
+    assert!(!work.path().join("game-UPDATE").exists());
+    let fresh = target.rediscover_export(&SilentProgress).unwrap();
+    let report = fresh
+        .export_target()
+        .unwrap()
+        .verify(SilentProgress)
+        .unwrap();
+    assert!(report.complete && report.issues.is_empty());
+}
+
+#[test]
 fn cancellation_in_the_activation_manifest_preserves_the_update_and_rollback() {
     let temp = tempfile::tempdir().unwrap();
     let base = base_game(temp.path());

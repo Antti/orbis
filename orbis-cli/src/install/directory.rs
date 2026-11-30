@@ -1,6 +1,6 @@
 //! Portable export inventories. These hashes detect changes, not authenticity.
 use super::{InstallError, Result, invalid, storage};
-use crate::fs_output::directory_identity;
+use crate::fs_output::{PinnedDirectory, directory_identity};
 pub use crate::inventory::{DirectoryIssue, DirectoryIssueKind};
 use crate::inventory::{FileRecord, JsonFile, TreeVerification, check_cancelled};
 use crate::{ExtractProgress, SilentProgress};
@@ -43,7 +43,7 @@ pub struct DirectoryReport {
 #[derive(Debug, Clone)]
 pub struct OpenedExport {
     path: PathBuf,
-    identity: (u64, u64),
+    directory: Arc<PinnedDirectory>,
     summary: std::result::Result<ExportSummary, Arc<InstallError>>,
 }
 
@@ -129,7 +129,7 @@ impl OpenedExport {
         dir: &Dir,
         progress: &impl ExtractProgress,
     ) -> Result<ExportManifest> {
-        check_export_identity(dir, self.identity)?;
+        check_export_identity(dir, &self.directory)?;
         let summary =
             self.summary
                 .as_ref()
@@ -139,7 +139,7 @@ impl OpenedExport {
         with_current_manifest(
             dir,
             progress,
-            || reopen_export(&self.path, self.identity),
+            || reopen_export(&self.path, &self.directory),
             |read| {
                 let manifest = read.map_err(unreadable_manifest)?;
                 summary.check(&manifest, progress)?;
@@ -155,12 +155,12 @@ impl OpenedExport {
         progress: &impl ExtractProgress,
     ) -> Result<Option<bool>> {
         if self.summary.is_err() {
-            check_export_identity(dir, self.identity)?;
+            check_export_identity(dir, &self.directory)?;
             // Any readable inventory means the damaged selection is stale.
             let read = with_current_manifest(
                 dir,
                 progress,
-                || reopen_export(&self.path, self.identity),
+                || reopen_export(&self.path, &self.directory),
                 |read| validate_manifest(&read?, progress),
             )?;
             return match read {
@@ -176,7 +176,7 @@ impl OpenedExport {
 
     pub(super) fn bind_install_path(&mut self, resolved: PathBuf) -> Result<()> {
         let dir = Dir::open_ambient_dir(&resolved, ambient_authority())?;
-        check_export_identity(&dir, self.identity)?;
+        check_export_identity(&dir, &self.directory)?;
         self.path = resolved;
         Ok(())
     }
@@ -226,11 +226,11 @@ pub fn inspect_export_with_progress(
         check_cancelled(progress)?;
         return Ok(None);
     }
-    let identity = directory_identity(&dir)?;
+    let directory = PinnedDirectory::new(&dir)?;
     let summary = with_current_manifest(
         &dir,
         progress,
-        || reopen_export(path, identity),
+        || reopen_export(path, &directory),
         |read| {
             let manifest = read?;
             validate_manifest(&manifest, progress)?;
@@ -245,7 +245,7 @@ pub fn inspect_export_with_progress(
     )?;
     Ok(Some(OpenedExport {
         path: path.to_path_buf(),
-        identity,
+        directory: Arc::new(directory),
         summary: summary.map_err(Arc::new),
     }))
 }
@@ -263,14 +263,14 @@ pub(super) fn read_manifest(dir: &Dir, progress: &impl ExtractProgress) -> Resul
     )?
 }
 
-fn reopen_export(path: &Path, identity: (u64, u64)) -> Result<Dir> {
+fn reopen_export(path: &Path, selected: &PinnedDirectory) -> Result<Dir> {
     let current = Dir::open_ambient_dir(path, ambient_authority())?;
-    check_export_identity(&current, identity)?;
+    check_export_identity(&current, selected)?;
     Ok(current)
 }
 
-fn check_export_identity(dir: &Dir, identity: (u64, u64)) -> Result<()> {
-    if directory_identity(dir)? != identity {
+fn check_export_identity(dir: &Dir, selected: &PinnedDirectory) -> Result<()> {
+    if !selected.matches(dir)? {
         return Err(invalid(
             "The export folder changed. Use Refresh on the Exported game screen to select the current copy.",
         ));

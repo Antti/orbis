@@ -28,6 +28,8 @@ jobs:
             filesystem: exfat-fuse
           - os: ubuntu-24.04
             filesystem: ext4
+          - os: windows-latest
+            filesystem: fat32
     steps:
       - uses: actions/checkout@v6
         with:
@@ -36,7 +38,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes exfatprogs exfat-fuse
-      - run: bash scripts/validation/filesystems.sh '${{ matrix.filesystem }}'
+      - if: runner.os != 'Windows'
+        run: bash scripts/validation/filesystems.sh '${{ matrix.filesystem }}'
+      - if: runner.os == 'Windows'
+        name: Check export replacement on a disposable FAT32 volume
+        shell: pwsh
+        run: |
+          $image = Join-Path $env:RUNNER_TEMP "orbis-$([guid]::NewGuid()).vhd"
+          "create vdisk file=`"$image`" maximum=256 type=expandable" | diskpart.exe
+          if ($LASTEXITCODE -ne 0) { throw "Could not create the test VHD" }
+          $mounted = Mount-DiskImage -ImagePath $image -PassThru
+          try {
+            $disk = $mounted | Get-Disk
+            if ($disk.PartitionStyle -eq 'RAW') {
+              $disk | Initialize-Disk -PartitionStyle MBR
+            }
+            $partition = $disk | New-Partition -UseMaximumSize -AssignDriveLetter
+            $volume = $partition | Format-Volume -FileSystem FAT32 -Confirm:$false
+            $env:ORBIS_TEST_EXPORT_ROOT = "$($volume.DriveLetter):\"
+            cargo test -p orbis-cli --lib --locked recreated_export_requires -- --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "Export selection test failed" }
+          } finally {
+            Dismount-DiskImage -ImagePath $image
+            Remove-Item -LiteralPath $image
+          }
   homebrew:
     name: Public PKG (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
