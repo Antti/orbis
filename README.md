@@ -26,7 +26,7 @@ Source builds also offer **Browse contents…** to search the PKG and extract
 individual files or folders. After a complete base-game extraction, **Open game
 folder in Orbis** shows the installed version and lets you add an update.
 
-<img src="assets/screenshots/package.png" width="640" alt="PS4Load open in Orbis, with one unreadable metadata entry and Games/LOAD00044 selected as the extraction folder">
+<img src="assets/screenshots/package.png" width="640" alt="PS4Load package summary with Browse contents beside the title and Games/LOAD00044 selected for full extraction">
 
 To try the package shown above, download [PS4Load](https://github.com/bucanero/ps4load/releases/tag/v0.5.0).
 For your own game, use its title ID in place of `CUSA00000` in the CLI examples.

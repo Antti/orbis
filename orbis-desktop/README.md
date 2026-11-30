@@ -34,6 +34,9 @@ flagged before extraction. macOS installer `.pkg` files cannot be read by Orbis.
   hides some of them. Matching destination files are reused and conflicts are
   preserved. If the game filesystem is unreadable, you can still browse the
   metadata and extract readable entries.
+
+  <img src="../assets/screenshots/package-contents.png" width="640" alt="PS4Load paths matching assets. Selecting the fonts folder includes its 159.9 KiB font and enables Extract selected.">
+
 - **Install update…** in the game-folder view (added after v0.6.0) opens a PKG
   picker and checks the selected update against the open game. If the PKG is for
   a different game or uses an unsupported update format, click **Choose another
