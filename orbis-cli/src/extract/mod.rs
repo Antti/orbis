@@ -112,7 +112,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
     pub fn extract_pfs(&self, output: impl AsRef<Path>) -> Result<(), ExtractError> {
         let plan = Plan {
             entries: vec![],
-            filesystem: read_filesystem(self.pkg)?,
+            filesystem: read_filesystem(self.pkg, &self.progress)?,
         };
         complete(self.run(plan, Some(output.as_ref()))?)
     }
@@ -223,7 +223,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
 
     /// Lists filesystem paths without extracting their contents.
     pub fn list_files(&self) -> Result<Vec<ListedItem>, ExtractError> {
-        let filesystem = read_filesystem(self.pkg)?;
+        let filesystem = read_filesystem(self.pkg, &self.progress)?;
         let mut items: Vec<_> = filesystem
             .dirs
             .iter()
@@ -253,6 +253,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
             .entries()
             .enumerate()
             .map(|(index, result)| {
+                self.check_cancelled()?;
                 let (_, entry) = result
                     .map_err(|source| ExtractError::ReadEntryFailed { num: index, source })?;
                 Ok(EntryWork {
@@ -284,7 +285,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
                 files: vec![],
             }
         } else {
-            read_filesystem(self.pkg)?
+            read_filesystem(self.pkg, &self.progress)?
         };
         let known: Vec<_> = entries
             .iter()

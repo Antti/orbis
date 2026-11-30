@@ -1,4 +1,5 @@
 use super::{ExtractError, output::valid_name};
+use crate::ExtractProgress;
 use orbis_pfs::directory::DirEntry;
 use orbis_pkg::Pkg;
 use std::{collections::HashSet, path::PathBuf};
@@ -69,9 +70,10 @@ pub(super) fn open_inner_filesystem<'a>(
     Ok(inner_pfs)
 }
 
-pub(super) fn read_filesystem<R: AsRef<[u8]>>(
-    pkg: &Pkg<R>,
-) -> Result<Filesystem<'_>, ExtractError> {
+pub(super) fn read_filesystem<'a, R: AsRef<[u8]>>(
+    pkg: &'a Pkg<R>,
+    progress: &impl ExtractProgress,
+) -> Result<Filesystem<'a>, ExtractError> {
     let (_, inner_pfs) = open_filesystems(pkg)?;
     let mut inner_root = inner_pfs
         .root()
@@ -86,7 +88,7 @@ pub(super) fn read_filesystem<R: AsRef<[u8]>>(
 
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    collect_pfs_items(inner_uroot, &mut dirs, &mut files)?;
+    collect_pfs_items(inner_uroot, &mut dirs, &mut files, progress)?;
     dirs.sort();
     files.sort_by(|a, b| a.output_path.cmp(&b.output_path));
     Ok(Filesystem { dirs, files })
@@ -105,6 +107,7 @@ fn collect_pfs_items<'a>(
     dir: orbis_pfs::directory::Directory<'a>,
     dirs: &mut Vec<PathBuf>,
     files: &mut Vec<FileWork<'a>>,
+    progress: &impl ExtractProgress,
 ) -> Result<(), ExtractError> {
     let mut pending = vec![(dir, PathBuf::new(), String::from("/"))];
     let mut visited = HashSet::new();
@@ -120,6 +123,9 @@ fn collect_pfs_items<'a>(
             })?;
 
         for (name, item) in items {
+            if progress.is_cancelled() {
+                return Err(ExtractError::Cancelled);
+            }
             let name_str =
                 std::str::from_utf8(&name).map_err(|_| ExtractError::UnsupportedFileName {
                     path: format!("{}{}", pfs_path, String::from_utf8_lossy(&name)),

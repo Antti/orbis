@@ -13,8 +13,10 @@ use std::{
     sync::Arc,
 };
 
+mod contents;
 mod passcode;
 mod verification;
+pub use contents::PackageContents;
 pub use passcode::Passcode;
 pub use verification::VerificationReport;
 
@@ -49,6 +51,10 @@ pub struct PackageSource {
 impl PackageSource {
     pub fn new(path: PathBuf, passcode: Option<Arc<Passcode>>) -> Self {
         Self { path, passcode }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     fn open(&self) -> Result<orbis_cli::MappedPackage> {
@@ -108,6 +114,7 @@ pub struct UpdatePreview {
 #[derive(Debug)]
 pub enum Operation {
     Inspect(PackageSource),
+    Browse(PackageSource),
     Verify {
         source: PackageSource,
         metadata_only: bool,
@@ -122,6 +129,7 @@ pub enum Operation {
     OpenFolder(install::GameTarget),
     Extract {
         source: PackageSource,
+        options: ExtractOptions,
         output: PathBuf,
         resume: bool,
     },
@@ -150,6 +158,7 @@ impl Operation {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Inspect(_) => "Reading package",
+            Self::Browse(_) => "Reading package contents",
             Self::Verify { .. } => "Verifying package",
             Self::PreviewExport { .. } => "Checking export",
             Self::Export(_) => "Exporting merged game",
@@ -172,8 +181,12 @@ impl Operation {
             Self::PreviewExport { .. } | Self::Export(_) => {
                 "Choose an original base with a managed separate update, or the base alone. Close the emulator. Resume checks existing files and preserves conflicts. Do not use an export until verification succeeds."
             }
+            Self::Browse(_) => "Reopen the package and try browsing its contents again.",
             Self::Inspect(_) => {
                 "Choose a PlayStation 4 PKG file. Other .pkg formats are not supported."
+            }
+            Self::Extract { options, .. } if !options.paths.is_empty() => {
+                "Matching files can be reused. Choose a different destination if an existing file conflicts."
             }
             Self::Extract { .. } => {
                 "Completed files remain in the destination. To retry, select the same folder and enable Resume. Conflicting files are preserved; choose a new folder if needed."
@@ -223,6 +236,7 @@ impl OutputFolder {
 #[derive(Debug)]
 pub enum Outcome {
     Inspected(Box<PackageInfo>),
+    Contents(PackageContents),
     UpdateTarget(std::result::Result<install::GameTarget, install::InstallError>),
     Verified(Box<VerificationReport>),
     ExportPreview(Box<install::ExportPreview>),
@@ -328,11 +342,15 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
         )))),
         _ if progress.is_cancelled() => Err(ExtractError::Cancelled.into()),
         Operation::Inspect(source) => Ok(Outcome::Inspected(Box::new(inspect(&source)?))),
+        Operation::Browse(source) => {
+            Ok(Outcome::Contents(PackageContents::read(source, progress)?))
+        }
         Operation::Extract {
             source,
+            options,
             output,
             resume,
-        } => extract(source, output, resume, progress),
+        } => extract(source, output, resume, &options, progress),
         Operation::PreviewExport {
             base,
             output,
@@ -520,20 +538,29 @@ fn extract(
     source: PackageSource,
     output: PathBuf,
     resume: bool,
+    options: &ExtractOptions,
     progress: &impl ExtractProgress,
 ) -> Result<Outcome> {
-    let pkg = source.open_filesystem(None, progress)?;
+    let pkg = if options.metadata_only {
+        source.open()?
+    } else {
+        source.open_filesystem(None, progress)?
+    };
     // Never overwrite a different file, including when resuming.
     let report = PkgExtractor::new(&pkg, progress, false)
         .with_resume(resume)
-        .extract_with_options(&output, &ExtractOptions::default())?;
+        .extract_with_options(&output, options)?;
     let incomplete = !report.skipped.is_empty();
-    let is_base = !incomplete
+    let is_base = options.paths.is_empty()
+        && !options.metadata_only
+        && !incomplete
         && install::base_metadata(&output)
             .is_ok_and(|base| base.content_id == pkg.header().content_id().as_str());
     Ok(Outcome::Finished {
         title: if incomplete {
             "Extraction incomplete"
+        } else if !options.paths.is_empty() {
+            "Selection extracted"
         } else {
             "Extraction complete"
         }

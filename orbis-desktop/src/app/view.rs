@@ -29,6 +29,7 @@ impl OrbisApp {
                                     )
                                     .clicked()
                             {
+                                self.contents = None;
                                 self.export = Some(super::tools::ExportState::default());
                                 self.notice = None;
                             }
@@ -72,6 +73,21 @@ impl OrbisApp {
                     .inner_margin(egui::Margin::symmetric(20, 12)),
             )
             .show(ui, |ui| {
+                if let Some(browser) = &mut self.contents {
+                    if self.notice.is_some() {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.result_details(ui));
+                        return;
+                    }
+                    let back = ui
+                        .add_enabled_ui(self.job.is_none() && !self.close_after_job, |ui| {
+                            browser.show(ui)
+                        })
+                        .inner;
+                    if back {
+                        self.contents = None;
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -182,8 +198,9 @@ impl OrbisApp {
         });
     }
 
-    fn package_summary(&self, ui: &mut egui::Ui) {
+    fn package_summary(&mut self, ui: &mut egui::Ui) {
         let info = self.package.as_ref().unwrap();
+        let mut browse = false;
         ui.horizontal(|ui| {
             if let Some(texture) = &self.artwork {
                 ui.add(
@@ -197,8 +214,18 @@ impl OrbisApp {
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(egui::Label::new(heading(&info.title, 21.0)).truncate())
-                    .on_hover_text(&info.title);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    browse = ui
+                        .add_enabled(
+                            self.job.is_none() && self.notice.is_none() && !self.close_after_job,
+                            egui::Button::new("Browse contents…"),
+                        )
+                        .clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(heading(&info.title, 21.0)).truncate())
+                            .on_hover_text(&info.title);
+                    });
+                });
                 ui.label(format!("{} · {}", info.kind, info.title_id));
                 let metadata = format!(
                     "App version {}  ·  {}  ·  Minimum system {}",
@@ -219,6 +246,12 @@ impl OrbisApp {
             ui.label(muted(ui, "Region is inferred from the content ID. The system version is declared by the package; neither establishes emulator compatibility.").size(12.0));
             if let Some(error) = info.update.readiness.rejection() { ui.label(muted(ui, operations::Failure::from_error(error).details).size(12.0)); }
         });
+        if browse {
+            self.start(Operation::Browse(PackageSource::new(
+                info.path.clone(),
+                self.passcode.clone(),
+            )));
+        }
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -454,6 +487,12 @@ impl OrbisApp {
             }
             return;
         }
+        if let Some(browser) = &mut self.contents {
+            if let Some(operation) = browser.footer(ui, frame) {
+                self.start(operation);
+            }
+            return;
+        }
         if self.export.is_some() {
             self.export_footer(ui, frame);
             return;
@@ -498,6 +537,7 @@ impl OrbisApp {
                             .clicked()
                         {
                             self.start(Operation::Extract {
+                                options: Default::default(),
                                 source,
                                 output: output.unwrap(),
                                 resume: self.resume,

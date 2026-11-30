@@ -27,6 +27,13 @@ flagged before extraction. macOS installer `.pkg` files cannot be read by Orbis.
   same destination and folder name and enable **Resume**. Matching files are
   checked before reuse; conflicting files remain untouched. After a complete
   base-game extraction, **Open game folder in Orbis** opens its status (added after v0.6.0).
+- **Browse contents…** (added after v0.6.0) lists paths and file sizes on demand.
+  Search for a name such as `param.sfo`, select files or a folder, then click
+  **Extract selected…** and choose a destination. Files keep their paths within
+  the package. Selecting a folder includes all its contents, even when a search
+  hides some of them. Matching destination files are reused and conflicts are
+  preserved. If the game filesystem is unreadable, you can still browse the
+  metadata and extract readable entries.
 - **Install update…** in the game-folder view (added after v0.6.0) opens a PKG
   picker and checks the selected update against the open game. If the PKG is for
   a different game or uses an unsupported update format, click **Choose another
@@ -130,7 +137,7 @@ support for exclusive renames; macOS exFAT users should use separate updates and
 **Export game…** instead. The update preview estimates patch staging space and reports the
 size of retained originals; it does not reserve space.
 
-Recovery for interrupted separate updates, selective extraction, and streamed
+Recovery for interrupted separate updates and streamed
 per-check verification reports remain in the [CLI](../orbis-cli/README.md).
 
 The app accepts one package path as its first argument. Windows **Open with** can

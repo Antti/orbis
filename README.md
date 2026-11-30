@@ -21,8 +21,10 @@ The desktop game-folder view and the option to combine `--resume` with
 Drop a PS4 PKG onto the window. Check the title and version, choose a destination
 and folder name, then click **Extract files**. To continue an interrupted
 extraction, select the same output and turn on **Resume an unfinished extraction**.
-After a complete base-game extraction, source builds offer **Open game folder
-in Orbis** to see the installed version or add an update.
+
+Source builds also offer **Browse contents…** to search the PKG and extract
+individual files or folders. After a complete base-game extraction, **Open game
+folder in Orbis** shows the installed version and lets you add an update.
 
 <img src="assets/screenshots/package.png" width="640" alt="PS4Load open in Orbis, with one unreadable metadata entry and Games/LOAD00044 selected as the extraction folder">
 

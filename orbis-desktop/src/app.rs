@@ -4,6 +4,7 @@ use crate::{
 };
 use eframe::egui;
 
+mod contents;
 mod game;
 #[cfg(test)]
 mod tests;
@@ -85,6 +86,7 @@ pub struct OrbisApp {
     ctx: egui::Context,
     package: Option<PackageInfo>,
     artwork: Option<egui::TextureHandle>,
+    contents: Option<contents::ContentsBrowser>,
     action: Action,
     parent: Option<PathBuf>,
     folder_name: String,
@@ -136,6 +138,7 @@ impl OrbisApp {
         self.refreshing_package = false;
         self.export = None;
         self.package = None;
+        self.contents = None;
         self.artwork = None;
         self.parent = None;
         if !matches!((&self.base, &base), (UpdateBase::Game(old), UpdateBase::Game(new)) if old.path() == new.path())
@@ -261,6 +264,9 @@ impl OrbisApp {
                 } else {
                     self.update_target = UpdateTargetState::Unchecked;
                 }
+            }
+            Ok(Outcome::Contents(listing)) => {
+                self.contents = Some(contents::ContentsBrowser::new(listing));
             }
             Ok(Outcome::UpdateTarget(Ok(target))) => {
                 self.base = match self.base {
