@@ -37,6 +37,9 @@ const PFSC_MAGIC: &[u8; 4] = b"PFSC";
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum OpenError {
+    #[snafu(context(false), display("{source}"))]
+    Cancelled { source: crate::Cancelled },
+
     #[snafu(display("invalid or unsupported PFSC block size"))]
     InvalidBlockSize,
 
@@ -104,6 +107,12 @@ impl<I: Image> PfscImage<I> {
     ///
     /// Reads the PFSC header and block offset table at construction time.
     pub fn open(source: I) -> Result<Self, OpenError> {
+        Self::open_with_cancel(source, || false)
+    }
+
+    /// Opens the PFSC block table with cancellation checks during indexing.
+    pub fn open_with_cancel(source: I, cancelled: impl Fn() -> bool) -> Result<Self, OpenError> {
+        crate::Cancelled::check(&cancelled)?;
         // Read header.
         let mut header_buf = [0u8; size_of::<PfscHeader>()];
 
@@ -153,6 +162,7 @@ impl<I: Image> PfscImage<I> {
         // Decode explicitly so the table is portable to big-endian hosts too.
         let mut table_buf = [0; 8192];
         for i in (0..count).step_by(table_buf.len() / 8) {
+            crate::Cancelled::check(&cancelled)?;
             let bytes = min(count - i, table_buf.len() / 8) * 8;
             source
                 .read_exact_at(block_offsets_offset + i as u64 * 8, &mut table_buf[..bytes])
@@ -161,7 +171,10 @@ impl<I: Image> PfscImage<I> {
                 compressed_blocks.push(u64::from_le_bytes(*value));
             }
         }
-        for offsets in compressed_blocks.windows(2) {
+        for (i, offsets) in compressed_blocks.windows(2).enumerate() {
+            if i.is_multiple_of(1024) {
+                crate::Cancelled::check(&cancelled)?;
+            }
             let size = offsets[1]
                 .checked_sub(offsets[0])
                 .ok_or(OpenError::InvalidBlockMapping)?;

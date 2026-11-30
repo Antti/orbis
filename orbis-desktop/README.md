@@ -38,6 +38,9 @@ flagged before extraction. macOS installer `.pkg` files cannot be read by Orbis.
   Switching sources clears the selection. If you replace the PKG, use **Open
   PKG…** to inspect the new file before browsing it.
 
+  Use **Close PKG** when you finish with the package. This releases the file
+  so you can eject its drive, including while an extracted game folder is open.
+
   <img src="../assets/screenshots/package-contents.png" width="640" alt="PS4Load paths matching assets. Selecting the fonts folder includes its 159.9 KiB font and enables Extract selected.">
 
 - **Install update…** in the game-folder view (added after v0.6.0) opens a PKG

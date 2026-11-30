@@ -5,6 +5,12 @@ use std::{fs, sync::atomic::Ordering};
 
 use crate::{common, features};
 
+impl PackageInfo {
+    pub(crate) fn file_weak_ref(&self) -> std::sync::Weak<SelectedPackageFile> {
+        Arc::downgrade(&self.file)
+    }
+}
+
 fn package(root: &Path) -> PathBuf {
     let path = root.join("game.pkg");
     fs::write(&path, common::update("01.01", "new.txt", b"NEW DATA")).unwrap();

@@ -535,20 +535,16 @@ fn large_folder_selection_keeps_only_requested_directories_and_file_parents() {
 }
 
 #[test]
-fn cancellation_is_checked_before_opening_a_queued_empty_directory() {
+fn cancellation_during_filesystem_indexing_is_reported_to_the_extractor() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    // uroot contains one empty subfolder. Cancel after the root and its single
-    // entry have been visited, immediately before the subfolder is opened.
-    struct CancelAtChild(AtomicUsize);
-    impl ExtractProgress for CancelAtChild {
+    struct CancelDuringIndex(AtomicUsize);
+    impl ExtractProgress for CancelDuringIndex {
         fn is_cancelled(&self) -> bool {
             self.0.fetch_add(1, Ordering::Relaxed) >= 2
         }
     }
-    let mut inner = pfs("empty", &[], false);
-    le32(&mut inner, 3 * BS + 4, 3);
-    let package = Pkg::new(pkg(inner)).unwrap();
-    let extractor = PkgExtractor::new(&package, CancelAtChild(AtomicUsize::new(0)), false);
+    let package = Pkg::new(pkg(pfs("asset", b"data", false))).unwrap();
+    let extractor = PkgExtractor::new(&package, CancelDuringIndex(AtomicUsize::new(0)), false);
     assert!(matches!(
         extractor.list_files(),
         Err(ExtractError::Cancelled)

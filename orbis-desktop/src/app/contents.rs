@@ -226,7 +226,7 @@ mod tests {
     use crate::{
         app::{
             OrbisApp,
-            tests::{click, finish, frame},
+            tests::{click, finish, frame, opened_game},
         },
         common, features,
         operations::{self, Outcome, OutputFolder},
@@ -249,6 +249,46 @@ mod tests {
         finish(&mut app);
         assert!(app.contents.is_some());
         app
+    }
+
+    #[test]
+    fn close_pkg_releases_the_summary_and_browser_handles() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        fs::write(&path, features::signed_pkg()).unwrap();
+        let mut app = OrbisApp::new(&egui::Context::default(), Some(path));
+        finish(&mut app);
+        let file = app.package.as_ref().unwrap().file_weak_ref();
+        click(&mut app, "Browse contents…");
+        assert!(
+            frame(&mut app, Default::default())
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Close PKG") && node.is_disabled())
+        );
+        finish(&mut app);
+        assert!(app.contents.is_some());
+        click(&mut app, "Close PKG");
+        assert!(file.upgrade().is_none());
+        assert!(app.contents.is_none() && app.package.is_none());
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn close_pkg_releases_the_source_while_the_game_folder_stays_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        fs::write(&path, features::signed_pkg()).unwrap();
+        let mut app = open_browser(&path);
+        let file = app.package.as_ref().unwrap().file_weak_ref();
+        let base = common::base_game(temp.path());
+        app.open_game(base.clone());
+        finish(&mut app);
+        click(&mut app, "Close PKG");
+        assert!(file.upgrade().is_none());
+        assert_eq!(opened_game(&app).target.path(), base);
+        click(&mut app, "Back");
+        assert!(app.folder.is_none() && app.package.is_none());
     }
 
     #[test]

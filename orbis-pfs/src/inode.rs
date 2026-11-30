@@ -50,6 +50,9 @@ pub struct InodeRaw {
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum LoadBlocksError {
+    #[snafu(context(false), display("{source}"))]
+    Cancelled { source: crate::Cancelled },
+
     #[snafu(display("invalid block count for inode #{inode}"))]
     InvalidBlockCount { inode: usize },
 
@@ -195,6 +198,16 @@ impl Inode {
         image: &dyn Image,
         block_size: u32,
     ) -> Result<Vec<u32>, LoadBlocksError> {
+        self.load_block_map_with_cancel(image, block_size, &|| false)
+    }
+
+    pub(crate) fn load_block_map_with_cancel(
+        &self,
+        image: &dyn Image,
+        block_size: u32,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Vec<u32>, LoadBlocksError> {
+        crate::Cancelled::check(cancelled)?;
         ensure!(block_size > 0, InvalidBlockCountSnafu { inode: self.index });
         let block_count = self.blocks() as usize;
         let available = image.len() / u64::from(block_size);
@@ -223,8 +236,9 @@ impl Inode {
                 .checked_add(self.blocks())
                 .ok_or(LoadBlocksError::InvalidBlockCount { inode: self.index })?;
             ensure!(u64::from(end) <= available, NotExistsSnafu { block: start });
-            for block in start..end {
-                blocks.push(block);
+            for chunk in (start..end).step_by(4096) {
+                crate::Cancelled::check(cancelled)?;
+                blocks.extend(chunk..chunk.saturating_add(4096).min(end));
             }
             return Ok(blocks);
         }
@@ -246,6 +260,7 @@ impl Inode {
 
         let mut block0 = vec![0; block_size as usize];
 
+        crate::Cancelled::check(cancelled)?;
         image
             .read_exact_at(offset, &mut block0)
             .context(ReadSnafu { block: block_num })?;
@@ -253,6 +268,9 @@ impl Inode {
         let mut data = block0.as_slice();
 
         while let Some(i) = self.read_indirect(&mut data) {
+            if blocks.len().is_multiple_of(4096) {
+                crate::Cancelled::check(cancelled)?;
+            }
             ensure!(u64::from(i) < available, NotExistsSnafu { block: i });
             blocks.push(i);
             if blocks.len() == block_count {
@@ -264,6 +282,7 @@ impl Inode {
         let block_num = self.indirect_blocks[1];
         let offset = (block_num as u64) * bs;
 
+        crate::Cancelled::check(cancelled)?;
         image
             .read_exact_at(offset, &mut block0)
             .context(ReadSnafu { block: block_num })?;
@@ -274,6 +293,7 @@ impl Inode {
         while let Some(i) = self.read_indirect(&mut data0) {
             let offset = (i as u64) * bs;
 
+            crate::Cancelled::check(cancelled)?;
             image
                 .read_exact_at(offset, &mut block1)
                 .context(ReadSnafu { block: block_num })?;
@@ -281,6 +301,9 @@ impl Inode {
             let mut data1 = block1.as_slice();
 
             while let Some(j) = self.read_indirect(&mut data1) {
+                if blocks.len().is_multiple_of(4096) {
+                    crate::Cancelled::check(cancelled)?;
+                }
                 ensure!(u64::from(j) < available, NotExistsSnafu { block: j });
                 blocks.push(j);
                 if blocks.len() == block_count {

@@ -19,7 +19,9 @@ impl OrbisApp {
                     theme::package_mark(ui, 26.0);
                     ui.label(heading("Orbis", 18.0));
                     {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let layout =
+                            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true);
+                        ui.with_layout(layout, |ui| {
                             if self.folder.is_none()
                                 && self.export.is_none()
                                 && ui
@@ -41,6 +43,16 @@ impl OrbisApp {
                                 .clicked()
                             {
                                 self.choose_game(frame);
+                            }
+                            if self.package.is_some()
+                                && ui
+                                    .add_enabled(
+                                        self.job.is_none() && !self.close_after_job,
+                                        egui::Button::new("Close PKG"),
+                                    )
+                                    .clicked()
+                            {
+                                self.close_package();
                             }
                             if ui
                                 .add_enabled(self.job.is_none(), egui::Button::new("Open PKG…"))
@@ -127,8 +139,7 @@ impl OrbisApp {
                         self.choose_package(frame, UpdateBase::Game(base.clone()));
                     }
                     if ui.button("Back to game").clicked() {
-                        self.reset_package(UpdateBase::default());
-                        self.refresh_game(base);
+                        self.close_package();
                     }
                 });
             });

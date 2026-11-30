@@ -9,41 +9,30 @@ pub(super) struct Filesystem<'a> {
     pub files: Vec<FileWork<'a>>,
 }
 
-pub(super) fn open_filesystems<R: AsRef<[u8]>>(
-    pkg: &Pkg<R>,
-) -> Result<
-    (
-        std::sync::Arc<orbis_pfs::Pfs<'_>>,
-        std::sync::Arc<orbis_pfs::Pfs<'_>>,
-    ),
-    ExtractError,
-> {
-    let outer = open_outer_filesystem(pkg)?;
-    let inner = open_inner_filesystem(&outer)?;
-    Ok((outer, inner))
-}
-
-pub(super) fn open_outer_filesystem<R: AsRef<[u8]>>(
-    pkg: &Pkg<R>,
-) -> Result<std::sync::Arc<orbis_pfs::Pfs<'_>>, ExtractError> {
+pub(super) fn open_outer_filesystem<'a, R: AsRef<[u8]>>(
+    pkg: &'a Pkg<R>,
+    progress: &impl ExtractProgress,
+) -> Result<std::sync::Arc<orbis_pfs::Pfs<'a>>, ExtractError> {
     let pfs_image = pkg.get_pfs_image().ok_or(ExtractError::NoPfsImage)?;
     let key = (!pfs_image.ekpfs.is_empty()).then_some(pfs_image.ekpfs);
-    orbis_pfs::open_slice(pfs_image.data, key)
+    orbis_pfs::open_slice_with_cancel(pfs_image.data, key, || progress.is_cancelled())
         .map_err(|source| ExtractError::OpenOuterPfsFailed { source })
 }
 
 pub(super) fn open_inner_filesystem<'a>(
     outer_pfs: &std::sync::Arc<orbis_pfs::Pfs<'a>>,
+    progress: &impl ExtractProgress,
 ) -> Result<std::sync::Arc<orbis_pfs::Pfs<'a>>, ExtractError> {
+    let cancelled = || progress.is_cancelled();
     let mut outer_root = outer_pfs
         .root()
-        .open()
+        .open_with_cancel(cancelled)
         .map_err(|e| ExtractError::OpenOuterSuperRootFailed { source: e })?;
 
     // Open outer uroot directory.
     let mut outer_uroot = match outer_root.remove(b"uroot") {
         Some(DirEntry::Directory(d)) => d
-            .open()
+            .open_with_cancel(cancelled)
             .map_err(|e| ExtractError::OpenOuterUrootFailed { source: e })?,
         _ => return Err(ExtractError::NoOuterUroot),
     };
@@ -58,26 +47,25 @@ pub(super) fn open_inner_filesystem<'a>(
     let is_compressed = inner_file.is_compressed();
     let file_image = inner_file.into_image();
 
-    let inner_pfs = if is_compressed {
-        let pfsc = orbis_pfs::pfsc::PfscImage::open(file_image)
-            .map_err(|e| ExtractError::CreateDecompressorFailed { source: e })?;
-        orbis_pfs::open_image(pfsc).map_err(|e| ExtractError::OpenInnerPfsFailed { source: e })?
+    let inner = if is_compressed {
+        let pfsc = orbis_pfs::pfsc::PfscImage::open_with_cancel(file_image, cancelled)
+            .map_err(|source| ExtractError::CreateDecompressorFailed { source })?;
+        orbis_pfs::open_image_with_cancel(pfsc, cancelled)
     } else {
-        orbis_pfs::open_image(file_image)
-            .map_err(|e| ExtractError::OpenInnerPfsFailed { source: e })?
+        orbis_pfs::open_image_with_cancel(file_image, cancelled)
     };
-
-    Ok(inner_pfs)
+    inner.map_err(|source| ExtractError::OpenInnerPfsFailed { source })
 }
 
 pub(super) fn read_filesystem<'a, R: AsRef<[u8]>>(
     pkg: &'a Pkg<R>,
     progress: &impl ExtractProgress,
 ) -> Result<Filesystem<'a>, ExtractError> {
-    let (_, inner_pfs) = open_filesystems(pkg)?;
+    let outer = open_outer_filesystem(pkg, progress)?;
+    let inner_pfs = open_inner_filesystem(&outer, progress)?;
     let mut inner_root = inner_pfs
         .root()
-        .open()
+        .open_with_cancel(|| progress.is_cancelled())
         .map_err(|e| ExtractError::OpenInnerSuperRootFailed { source: e })?;
 
     // Get inner uroot.
@@ -117,7 +105,7 @@ fn collect_pfs_items<'a>(
             return Err(ExtractError::RepeatedDirectory { path: pfs_path });
         }
         let items = dir
-            .open()
+            .open_with_cancel(|| progress.is_cancelled())
             .map_err(|e| ExtractError::OpenPfsDirectoryFailed {
                 path: pfs_path.to_string(),
                 source: e,

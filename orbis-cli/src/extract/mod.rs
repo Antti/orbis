@@ -124,7 +124,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
     pub fn extract_pfs(&self, output: impl AsRef<Path>) -> Result<(), ExtractError> {
         let plan = Plan {
             entries: vec![],
-            filesystem: read_filesystem(self.pkg, &self.progress)?,
+            filesystem: self.filesystem()?,
         };
         complete(self.run(plan, Some(output.as_ref()))?)
     }
@@ -202,7 +202,8 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
                 )
                 .map_err(integrity_error)?;
             }
-            let outer = filesystem::open_outer_filesystem(self.pkg)?;
+            let outer =
+                filesystem::open_outer_filesystem(self.pkg, &self.progress).map_err(pfs_error)?;
             let report = outer
                 .verify_integrity_with(
                     key,
@@ -212,7 +213,8 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
                 .map_err(integrity_error)?;
             result.macs += report.checked;
             result.missing += report.missing;
-            let inner = filesystem::open_inner_filesystem(&outer)?;
+            let inner =
+                filesystem::open_inner_filesystem(&outer, &self.progress).map_err(pfs_error)?;
             let report = inner
                 .verify_integrity_with(
                     key,
@@ -245,7 +247,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
 
     /// Lists filesystem paths without extracting their contents.
     pub fn list_files(&self) -> Result<Vec<ListedItem>, ExtractError> {
-        let filesystem = read_filesystem(self.pkg, &self.progress)?;
+        let filesystem = self.filesystem()?;
         let mut items: Vec<_> = filesystem
             .dirs
             .iter()
@@ -268,6 +270,10 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
         }));
         items.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(items)
+    }
+
+    fn filesystem(&self) -> Result<Filesystem<'a>, ExtractError> {
+        read_filesystem(self.pkg, &self.progress).map_err(pfs_error)
     }
 
     fn entries(&self, prefix: bool) -> Result<Vec<EntryWork>, ExtractError> {
@@ -312,7 +318,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
         };
         if scope != ExtractionScope::Metadata {
             self.progress.phase("Reading filesystem");
-            filesystem = read_filesystem(self.pkg, &self.progress)?;
+            filesystem = self.filesystem()?;
         }
         if !paths.is_empty() {
             entries = selection.filter(entries, |entry| entry.path.as_deref(), &self.progress)?;
@@ -475,6 +481,15 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
     }
 }
 
+// Preserve the extractor's cancellation result through nested PFS read errors.
+fn pfs_error(error: ExtractError) -> ExtractError {
+    if snafu::ChainCompat::new(&error).any(|cause| cause.is::<orbis_pfs::Cancelled>()) {
+        ExtractError::Cancelled
+    } else {
+        error
+    }
+}
+
 fn check_cancelled(progress: &impl ExtractProgress) -> Result<(), ExtractError> {
     if progress.is_cancelled() {
         Err(ExtractError::Cancelled)
@@ -594,12 +609,14 @@ fn process_file<P: ExtractProgress>(
 ) -> Result<u64, ExtractError> {
     let source: Box<dyn Image + '_> = if work.file.is_compressed() {
         Box::new(
-            orbis_pfs::pfsc::PfscImage::open(work.file.clone().into_image()).map_err(|source| {
-                ExtractError::DecompressFileFailed {
-                    path: work.pfs_path.clone(),
-                    source,
-                }
-            })?,
+            orbis_pfs::pfsc::PfscImage::open_with_cancel(work.file.clone().into_image(), || {
+                progress.is_cancelled()
+            })
+            .map_err(|source| ExtractError::DecompressFileFailed {
+                path: work.pfs_path.clone(),
+                source,
+            })
+            .map_err(pfs_error)?,
         )
     } else {
         Box::new(work.file.clone().into_image())

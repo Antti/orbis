@@ -136,7 +136,6 @@ impl OrbisApp {
         self.reset_passcode_input();
         self.verification = None;
         self.refreshing_package = false;
-        self.export = None;
         self.package = None;
         self.contents = None;
         self.artwork = None;
@@ -147,14 +146,27 @@ impl OrbisApp {
         }
         self.base = base;
         self.update_target = UpdateTargetState::Unchecked;
-        self.folder = None;
         self.folder_name.clear();
         self.resume = false;
     }
 
     fn open_package(&mut self, path: PathBuf, base: UpdateBase) {
+        self.export = None;
+        self.folder = None;
         self.reset_package(base);
         self.start(Operation::OpenPackage(path));
+    }
+
+    fn close_package(&mut self) {
+        let base = std::mem::take(&mut self.base);
+        self.reset_package(UpdateBase::default());
+        if self.folder.is_none() && self.export.is_none() {
+            self.notice = None;
+            self.warnings = Details::default();
+            if let UpdateBase::Game(target) = base {
+                self.refresh_game(target);
+            }
+        }
     }
 
     fn start(&mut self, operation: Operation) {
