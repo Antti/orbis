@@ -33,6 +33,642 @@ fn no_staging(parent: &Path) {
 }
 
 #[test]
+fn malformed_export_json_preserves_the_parse_error_for_verification_and_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    fs::write(output.join(super::super::directory::MANIFEST), b"{").unwrap();
+    for error in [
+        install::verify_directory(&output, SilentProgress).unwrap_err(),
+        resume_export(&base, &output, SilentProgress).unwrap_err(),
+    ] {
+        assert!(matches!(error, install::InstallError::State { source } if source.is_eof()));
+    }
+}
+
+enum ManifestReadAction<'a> {
+    Cancel,
+    Replace(&'a (dyn Fn() + Send + Sync)),
+}
+
+struct DuringManifestRead<'a> {
+    after: &'static str,
+    action: ManifestReadAction<'a>,
+    armed: AtomicBool,
+    reading: AtomicBool,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl<'a> DuringManifestRead<'a> {
+    fn new(after: &'static str, action: ManifestReadAction<'a>) -> Self {
+        Self {
+            after,
+            action,
+            armed: false.into(),
+            reading: false.into(),
+            bytes: 0.into(),
+        }
+    }
+}
+
+impl ExtractProgress for DuringManifestRead<'_> {
+    fn phase(&self, name: &str) {
+        if name == self.after {
+            self.armed.store(true, Ordering::Relaxed);
+        }
+        self.reading.store(
+            name == "Reading export manifest" && self.armed.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn bytes_processed(&self, bytes: u64) {
+        if !self.reading.load(Ordering::Relaxed) || bytes == 0 {
+            return;
+        }
+        let previous = self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if previous == 0
+            && let ManifestReadAction::Replace(replace) = self.action
+        {
+            replace();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(self.action, ManifestReadAction::Cancel) && self.bytes.load(Ordering::Relaxed) > 0
+    }
+}
+
+// Trailing JSON whitespace makes the manifest span multiple read chunks.
+fn pad_export_manifest(folder: &Path) -> u64 {
+    let manifest = folder.join(install::directory::MANIFEST);
+    let mut data = fs::read(&manifest).unwrap();
+    data.resize(256 * 1024, b' ');
+    fs::write(manifest, &data).unwrap();
+    data.len() as u64
+}
+
+#[test]
+fn recreated_export_requires_a_fresh_selection_on_configured_external_filesystem() {
+    let local = tempfile::tempdir().unwrap();
+    let volume = std::env::var_os("ORBIS_TEST_EXPORT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local.path().to_owned());
+    let work = tempfile::tempdir_in(volume).unwrap();
+    let selected = work.path().join("game");
+    let base = base_game(local.path());
+    let restore_copy = || resume_export(&base, &selected, SilentProgress).unwrap();
+    restore_copy();
+    let manifest_path = selected.join(install::directory::MANIFEST);
+    let original_manifest = fs::read(&manifest_path).unwrap();
+    let target = GameTarget::open(selected.clone())
+        .bind_export(&SilentProgress)
+        .unwrap();
+    let pkg = Pkg::new(update("01.09", "base.txt", b"PATCH")).unwrap();
+    let plan = install::plan(&pkg, &selected).unwrap();
+
+    // A delete-pending directory on Windows may keep its old name until the
+    // last handle closes. Move it aside first so the displayed name is free.
+    let removed = work.path().join("removed-original");
+    fs::rename(&selected, &removed).unwrap();
+    fs::remove_dir_all(removed).unwrap();
+    restore_copy();
+    assert_eq!(fs::read(manifest_path).unwrap(), original_manifest);
+
+    let error = target
+        .apply_update(&pkg, &plan, SilentProgress)
+        .unwrap_err();
+    assert!(error.to_string().contains("Refresh"), "{error}");
+    assert!(!work.path().join(".game.orbis-install").exists());
+    assert!(!work.path().join("game-UPDATE").exists());
+    let fresh = target.rediscover_export(&SilentProgress).unwrap();
+    let report = fresh
+        .export_target()
+        .unwrap()
+        .verify(SilentProgress)
+        .unwrap();
+    assert!(report.complete && report.issues.is_empty());
+}
+
+#[test]
+fn cancellation_in_the_activation_manifest_preserves_the_update_and_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    let size = pad_export_manifest(&output);
+    install_update(&output, "base.txt", b"FIRST");
+    let second = Pkg::new(update("01.10", "base.txt", b"SECOND")).unwrap();
+    install::install(&second, &output, SilentProgress).unwrap();
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let third = Pkg::new(update("01.11", "base.txt", b"THIRD")).unwrap();
+    let plan = install::plan(&third, &output).unwrap();
+    let progress = DuringManifestRead::new("Activating update", ManifestReadAction::Cancel);
+
+    let error = target.apply_update(&third, &plan, &progress).unwrap_err();
+    assert!(matches!(
+        error,
+        install::InstallError::Extract {
+            source: ExtractError::Cancelled
+        }
+    ));
+    assert!((1..size).contains(&progress.bytes.load(Ordering::Relaxed)));
+    let status = install::status(&output, SilentProgress).unwrap();
+    assert!(!status.pending_recovery && status.issues.is_empty());
+    assert_eq!(status.active_version.as_deref(), Some("01.10"));
+    assert_eq!(status.rollback_version.as_deref(), Some("01.09"));
+    let active_file = temp.path().join("export-UPDATE/base.txt");
+    assert_eq!(fs::read(&active_file).unwrap(), b"SECOND");
+    install::rollback(&output).unwrap();
+    assert_eq!(fs::read(active_file).unwrap(), b"FIRST");
+}
+
+#[test]
+fn cancellation_in_the_final_manifest_stops_every_export_verifier() {
+    fn check(
+        size: u64,
+        verify: impl FnOnce(&DuringManifestRead) -> install::Result<install::DirectoryReport>,
+    ) {
+        let progress =
+            DuringManifestRead::new("Verifying exported files", ManifestReadAction::Cancel);
+        let error = verify(&progress).unwrap_err();
+        assert!(matches!(
+            error,
+            install::InstallError::Extract {
+                source: ExtractError::Cancelled
+            }
+        ));
+        assert!((1..size).contains(&progress.bytes.load(Ordering::Relaxed)));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    let receipt = export_for_verification(&base, &output, false, SilentProgress).unwrap();
+    let size = pad_export_manifest(&output);
+    let mut opened = install::inspect_export(&output).unwrap().unwrap();
+    check(size, |progress| {
+        install::verify_directory(&output, progress)
+    });
+    check(size, |progress| opened.verify(progress));
+    check(size, |progress| receipt.verify(progress));
+}
+
+#[test]
+fn manifest_replaced_during_final_read_preserves_the_installed_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    pad_export_manifest(&output);
+    install_update(&output, "base.txt", b"FIRST");
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let second = Pkg::new(update("01.10", "base.txt", b"SECOND")).unwrap();
+    let plan = install::plan(&second, &output).unwrap();
+
+    let path = output.join(install::directory::MANIFEST);
+    let mut manifest: install::directory::ExportManifest =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest.complete = false;
+    let replacement = temp.path().join("incomplete.json");
+    fs::write(&replacement, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let replace = || {
+        fs::rename(&path, temp.path().join("old.json")).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+    };
+    let progress =
+        DuringManifestRead::new("Activating update", ManifestReadAction::Replace(&replace));
+    let error = target.apply_update(&second, &plan, progress).unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
+    let status = install::status(&output, SilentProgress).unwrap();
+    assert!(!status.pending_recovery && status.issues.is_empty());
+    assert_eq!(status.active_version.as_deref(), Some("01.09"));
+    assert_eq!(status.rollback, "base");
+    assert_eq!(
+        fs::read(temp.path().join("export-UPDATE/base.txt")).unwrap(),
+        b"FIRST"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_replaced_during_final_read_cannot_receive_a_verification_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    let moved = temp.path().join("moved");
+    let replacement = temp.path().join("replacement");
+    let receipt = export_for_verification(&base, &output, false, SilentProgress).unwrap();
+    pad_export_manifest(&output);
+    export_merged(&base, &replacement, SilentProgress).unwrap();
+    fs::write(replacement.join("base.txt"), b"UNVERIFIED").unwrap();
+    let mut opened = install::inspect_export(&output).unwrap().unwrap();
+    let swap = || {
+        fs::rename(&output, &moved).unwrap();
+        fs::rename(&replacement, &output).unwrap();
+    };
+    let check = |result: install::Result<install::DirectoryReport>| {
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("export destination changed"),
+            "{error}"
+        );
+        fs::rename(&output, &replacement).unwrap();
+        fs::rename(&moved, &output).unwrap();
+    };
+    let progress = || {
+        DuringManifestRead::new(
+            "Verifying exported files",
+            ManifestReadAction::Replace(&swap),
+        )
+    };
+    check(install::verify_directory(&output, progress()));
+    check(opened.verify(progress()));
+    check(receipt.verify(progress()));
+}
+
+#[test]
+fn verifier_checks_manifest_contents_after_scanning_even_when_file_metadata_matches() {
+    use install::directory::{MANIFEST, VerificationTarget, read_manifest};
+
+    struct RewriteOnScan<'a>(&'a Path);
+    impl ExtractProgress for RewriteOnScan<'_> {
+        fn phase(&self, name: &str) {
+            if name == "Verifying exported files" {
+                let file = fs::OpenOptions::new().write(true).open(self.0).unwrap();
+                let modified = file.metadata().unwrap().modified().unwrap();
+                let original = fs::read_to_string(self.0).unwrap();
+                let changed = original.replace("01.00", "01.01");
+                assert_ne!(original, changed);
+                fs::write(self.0, changed).unwrap();
+                file.set_modified(modified).unwrap();
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base_game(temp.path()), &output, SilentProgress).unwrap();
+    let dir = Dir::open_ambient_dir(&output, ambient_authority()).unwrap();
+    let expected = read_manifest(&dir, &SilentProgress).unwrap();
+    let path = output.join(MANIFEST);
+    let original = fs::read(&path).unwrap();
+    for target in [
+        VerificationTarget::Selected(&output),
+        VerificationTarget::Published(&output),
+    ] {
+        fs::write(&path, &original).unwrap();
+        let error = target
+            .verify(&dir, &expected, &RewriteOnScan(&path))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("export manifest changed"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_rejects_a_replaced_directory_even_when_its_manifest_is_damaged() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    for damaged in [false, true] {
+        let output = temp.path().join(format!("selected-{damaged}"));
+        let other = temp.path().join(format!("other-{damaged}"));
+        export_merged(&base, &output, SilentProgress).unwrap();
+        export_merged(&base, &other, SilentProgress).unwrap();
+        if damaged {
+            fs::write(output.join(install::directory::MANIFEST), b"{").unwrap();
+        }
+        pad_export_manifest(&output);
+        let swap = || {
+            fs::rename(&output, temp.path().join(format!("old-{damaged}"))).unwrap();
+            fs::rename(&other, &output).unwrap();
+        };
+        let progress = DuringManifestRead::new(
+            "Reading export manifest",
+            ManifestReadAction::Replace(&swap),
+        );
+        let error = install::inspect_export_with_progress(&output, &progress).unwrap_err();
+        assert!(error.to_string().contains("folder changed"), "{error}");
+        assert!(
+            install::inspect_export(&output)
+                .unwrap()
+                .unwrap()
+                .summary()
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn timestamp_preserving_edit_during_the_final_read_blocks_verification_and_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base_game(temp.path()), &output, SilentProgress).unwrap();
+    pad_export_manifest(&output);
+    let path = output.join(install::directory::MANIFEST);
+    let original = fs::read_to_string(&path).unwrap();
+    let changed = original.replace("01.00", "01.01");
+    assert_ne!(original, changed);
+    let rewrite = || {
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, &changed).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    let progress = |phase| DuringManifestRead::new(phase, ManifestReadAction::Replace(&rewrite));
+    let error =
+        install::verify_directory(&output, progress("Verifying exported files")).unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
+
+    fs::write(&path, original.as_bytes()).unwrap();
+    let pkg = Pkg::new(update("01.09", "base.txt", b"PATCH")).unwrap();
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let plan = install::plan(&pkg, &output).unwrap();
+    let error = target
+        .apply_update(&pkg, &plan, progress("Activating update"))
+        .unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
+    assert!(!temp.path().join("export-UPDATE").exists());
+    assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"BASE");
+}
+
+#[test]
+fn manifest_edited_during_final_read_cannot_receive_a_verification_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    pad_export_manifest(&output);
+    let path = output.join(install::directory::MANIFEST);
+    let mut manifest: install::directory::ExportManifest =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest.complete = false;
+    let incomplete = serde_json::to_vec(&manifest).unwrap();
+    let rewrite = || fs::write(&path, &incomplete).unwrap();
+    let progress = DuringManifestRead::new(
+        "Verifying exported files",
+        ManifestReadAction::Replace(&rewrite),
+    );
+    let error = install::verify_directory(&output, progress).unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
+}
+
+#[test]
+fn a_changed_export_inventory_stops_a_staged_update_before_activation() {
+    struct ReplaceInventory(PathBuf);
+    impl ExtractProgress for ReplaceInventory {
+        fn phase(&self, phase: &str) {
+            if phase == "Activating update" {
+                let mut manifest: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&self.0).unwrap()).unwrap();
+                manifest["directories"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("extra".into());
+                fs::write(&self.0, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    let pkg = Pkg::new(update("01.09", "base.txt", b"PATCH")).unwrap();
+    let target =
+        install::GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap())
+            .with_update(*pkg.header().content_id(), &SilentProgress)
+            .unwrap();
+    let plan = install::plan(&pkg, &output).unwrap();
+
+    let error = target
+        .apply_update(
+            &pkg,
+            &plan,
+            ReplaceInventory(output.join(super::super::directory::MANIFEST)),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("inventory changed"));
+    assert!(!temp.path().join("export-UPDATE").exists());
+    assert!(!temp.path().join(".export.orbis-install/staging").exists());
+    assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"BASE");
+}
+
+#[test]
+fn reexport_verifies_the_original_files_even_when_an_update_replaces_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let selected = temp.path().join("export");
+    export_merged(&base, &selected, SilentProgress).unwrap();
+    install_update(&selected, "base.txt", b"PATCH");
+    let file = selected.join("base.txt");
+    for resume in [true, false] {
+        let output = temp.path().join(format!("copy-{resume}"));
+        fs::remove_file(&file).unwrap();
+        let preview = || ExportPreview::new(&selected, &output, resume, SilentProgress);
+        assert!(
+            preview()
+                .unwrap_err()
+                .to_string()
+                .contains("base.txt (missing)")
+        );
+
+        fs::write(&file, b"BASE").unwrap();
+        let checked = preview().unwrap();
+        fs::write(&file, b"EDIT").unwrap();
+        assert!(
+            checked
+                .export(SilentProgress)
+                .unwrap_err()
+                .to_string()
+                .contains("base.txt (changed)")
+        );
+        assert!(!output.exists());
+
+        fs::write(&file, b"BASE").unwrap();
+        let result = checked.export(SilentProgress).unwrap();
+        assert!(result.verify(SilentProgress).unwrap().issues.is_empty());
+        assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"PATCH");
+    }
+}
+
+#[test]
+fn incomplete_export_stops_a_confirmed_copy_or_update() {
+    struct MarkIncomplete(PathBuf);
+    impl MarkIncomplete {
+        fn write(&self) {
+            let mut inventory: serde_json::Value =
+                serde_json::from_slice(&fs::read(&self.0).unwrap()).unwrap();
+            inventory["complete"] = false.into();
+            fs::write(&self.0, serde_json::to_vec(&inventory).unwrap()).unwrap();
+        }
+    }
+    impl ExtractProgress for MarkIncomplete {
+        fn phase(&self, phase: &str) {
+            if phase == "Activating update" {
+                self.write();
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let pkg = Pkg::new(update("01.09", "base.txt", b"PATCH")).unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base, &output, SilentProgress).unwrap();
+    let manifest = output.join(super::super::directory::MANIFEST);
+    let original = fs::read(&manifest).unwrap();
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let plan = install::plan(&pkg, &output).unwrap();
+    let copy = temp.path().join("copy");
+    let reexport = ExportPreview::from_target(target.clone(), &copy, true, SilentProgress).unwrap();
+    let change = MarkIncomplete(manifest.clone());
+    change.write();
+    assert!(
+        reexport
+            .export(SilentProgress)
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete")
+    );
+    assert!(!copy.exists());
+    let error = target
+        .apply_update(&pkg, &plan, SilentProgress)
+        .unwrap_err();
+    assert!(error.to_string().contains("incomplete"));
+    assert!(!temp.path().join(".export.orbis-install").exists());
+
+    fs::write(manifest, original).unwrap();
+    let error = target.apply_update(&pkg, &plan, change).unwrap_err();
+    assert!(error.to_string().contains("incomplete"), "{error}");
+    assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"BASE");
+    assert!(!temp.path().join("export-UPDATE").exists());
+    let status = install::status(&output, SilentProgress).unwrap();
+    assert!(
+        status.active_version.is_none() && !status.pending_recovery && status.issues.is_empty()
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn a_manifest_that_opens_but_cannot_be_read_still_allows_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base_game(temp.path()), &output, SilentProgress).unwrap();
+    install_update(&output, "base.txt", b"PATCH");
+    let path = output.join(install::directory::MANIFEST);
+    let locked = fs::File::open(&path).unwrap();
+    // Windows byte-range locks allow opening the file but reject reads on other handles.
+    fs2::FileExt::try_lock_exclusive(&locked).unwrap();
+    let opened = install::inspect_export(&output).unwrap().unwrap();
+    assert!(matches!(
+        opened.summary(),
+        Err(install::InstallError::Io { .. })
+    ));
+    let target = GameTarget::from_export(opened);
+    let (_, plan) = target.status_with_rollback(&SilentProgress).unwrap();
+    plan.unwrap().apply(&output, SilentProgress).unwrap();
+    assert!(!temp.path().join("export-UPDATE").exists());
+
+    drop(locked);
+    assert!(target.status_with_rollback(&SilentProgress).is_err());
+    assert!(
+        install::inspect_export(&output)
+            .unwrap()
+            .unwrap()
+            .summary()
+            .is_ok()
+    );
+}
+
+#[test]
+fn repairing_a_damaged_manifest_during_rollback_keeps_the_active_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("export");
+    export_merged(&base_game(temp.path()), &output, SilentProgress).unwrap();
+    install_update(&output, "base.txt", b"PATCH");
+    let path = output.join(install::directory::MANIFEST);
+    let repaired = temp.path().join("repaired.json");
+    fs::rename(&path, &repaired).unwrap();
+    fs::write(&path, b"{").unwrap();
+    pad_export_manifest(&output);
+    let target = GameTarget::from_export(install::inspect_export(&output).unwrap().unwrap());
+    let (_, rollback) = target.status_with_rollback(&SilentProgress).unwrap();
+    let repair = || {
+        fs::rename(&path, temp.path().join("damaged.json")).unwrap();
+        fs::rename(&repaired, &path).unwrap();
+    };
+    let progress = DuringManifestRead::new(
+        "Reading export manifest",
+        ManifestReadAction::Replace(&repair),
+    );
+    let error = rollback.unwrap().apply(&output, progress).unwrap_err();
+    assert!(error.to_string().contains("manifest changed"), "{error}");
+    let status = install::status(&output, SilentProgress).unwrap();
+    assert_eq!(status.active_version.as_deref(), Some("01.09"));
+    assert_eq!(status.rollback, "base");
+    assert!(!status.pending_recovery);
+}
+
+#[test]
+fn rollback_rechecks_the_selected_inventory_after_hashing_the_update() {
+    struct SyncInventory {
+        original: PathBuf,
+        replacement: PathBuf,
+        synced: AtomicBool,
+    }
+    impl ExtractProgress for SyncInventory {
+        fn bytes_processed(&self, _: u64) {
+            if !self.synced.swap(true, Ordering::Relaxed) {
+                fs::copy(&self.replacement, &self.original).unwrap();
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let selected = temp.path().join("export");
+    let replacement = temp.path().join("other");
+    export_merged(&base, &selected, SilentProgress).unwrap();
+    fs::write(base.join("extra"), b"NEW").unwrap();
+    export_merged(&base, &replacement, SilentProgress).unwrap();
+    install_update(&selected, "base.txt", b"PATCH");
+    let manifest = selected.join(super::super::directory::MANIFEST);
+    let open = || GameTarget::from_export(install::inspect_export(&selected).unwrap().unwrap());
+    for damaged in [false, true] {
+        if damaged {
+            fs::write(&manifest, b"{").unwrap();
+        }
+        let (_, plan) = open().status_with_rollback(&SilentProgress).unwrap();
+        let progress = SyncInventory {
+            original: manifest.clone(),
+            replacement: replacement.join(super::super::directory::MANIFEST),
+            synced: AtomicBool::new(false),
+        };
+        let error = plan.unwrap().apply(&selected, &progress).unwrap_err();
+        assert!(progress.synced.load(Ordering::Relaxed));
+        assert!(error.to_string().contains("Refresh"), "{error}");
+        let status = install::status(&selected, SilentProgress).unwrap();
+        assert_eq!(status.active_version.as_deref(), Some("01.09"));
+        assert_eq!(status.rollback, "base");
+        assert_eq!(
+            fs::read(temp.path().join("export-UPDATE/base.txt")).unwrap(),
+            b"PATCH"
+        );
+    }
+    let (_, fresh_plan) = open().status_with_rollback(&SilentProgress).unwrap();
+    fresh_plan
+        .unwrap()
+        .apply(&selected, SilentProgress)
+        .unwrap();
+}
+
+#[test]
 fn new_destination_shortfall_skips_update_and_source_hashing() {
     struct NoHashing;
     impl ExtractProgress for NoHashing {
@@ -45,7 +681,7 @@ fn new_destination_shortfall_skips_update_and_source_hashing() {
     install_update(&base, "base.txt", b"PATCH");
     let output = temp.path().join("merged");
     let location = storage::Layout::open(&base).unwrap();
-    let prepared = PreparedExport::new(&location, output.clone(), &NoHashing).unwrap();
+    let prepared = PreparedExport::new(&location, None, output.clone(), &NoHashing).unwrap();
     for resume in [false, true] {
         let mut filesystem = prepared.filesystem_plan(temp.path()).unwrap();
         filesystem.available_bytes = filesystem.required_free_bytes - 123;
@@ -55,7 +691,7 @@ fn new_destination_shortfall_skips_update_and_source_hashing() {
         assert_eq!(estimate.plan.filesystem.shortfall_bytes(), 123);
         assert!(manifest.is_none());
         let preview = ExportPreview {
-            base: base.clone(),
+            base: GameTarget::open(base.clone()),
             resume,
             estimate,
             manifest,
@@ -775,9 +1411,16 @@ fn cancelled_resumable_export_keeps_manifest_and_can_continue() {
     let report = install::verify_directory(&out, SilentProgress).unwrap();
     assert!(!report.complete);
     assert!(!report.issues.is_empty());
+    assert!(!out.join("sce_sys/param.sfo").exists());
+    let copy = temp.path().join("copy");
+    let preview = || ExportPreview::new(&out, &copy, true, SilentProgress);
+    let error = preview().unwrap_err();
+    assert!(error.to_string().contains("Resume the export"), "{error}");
+    assert!(!copy.exists());
     resume_export(&base, &out, SilentProgress).unwrap();
     let report = install::verify_directory(&out, SilentProgress).unwrap();
     assert!(report.complete && report.issues.is_empty());
+    preview().unwrap();
 }
 
 #[test]

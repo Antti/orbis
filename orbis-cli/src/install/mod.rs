@@ -12,7 +12,10 @@ pub use compatibility::{
 mod directory;
 mod export;
 mod merge;
-pub use directory::{DirectoryIssue, DirectoryIssueKind, DirectoryReport, verify_directory};
+pub use directory::{
+    DirectoryIssue, DirectoryIssueKind, DirectoryReport, ExportSummary, OpenedExport,
+    inspect_export, inspect_export_with_progress, verify_directory,
+};
 pub use merge::{MergeStatus, merge_status};
 mod preflight;
 mod rollback;
@@ -20,7 +23,7 @@ mod status;
 mod storage;
 mod transaction;
 pub use rollback::{SeparateRollback, rollback, rollback_with_progress};
-pub use status::{GameTarget, InstallationStatus, status, status_with_rollback};
+pub use status::{ExportTarget, GameTarget, InstallationStatus, status, status_with_rollback};
 
 pub use export::{
     ExportEstimate, ExportPlan, ExportPreview, ExportReport, ExportedDirectory, ResumePlan,
@@ -75,8 +78,23 @@ pub enum InstallError {
     Extract { source: ExtractError },
     #[snafu(display("invalid installation state"))]
     State { source: serde_json::Error },
+    #[snafu(display(
+        "Cannot read .orbis-export.json. Repair the manifest and run the check again."
+    ))]
+    UnreadableExportManifest {
+        source: std::sync::Arc<InstallError>,
+    },
 }
 impl InstallError {
+    fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            Self::Extract {
+                source: ExtractError::Cancelled
+            }
+        )
+    }
+
     fn missing_update_key(slot: usize) -> Self {
         if slot < orbis_pkg::passcode::ENTRY_KEY_COUNT {
             Self::MissingUpdateKey { slot }
@@ -188,7 +206,7 @@ impl InstallPlan {
         base: &Path,
         progress: impl ExtractProgress,
     ) -> Result<InstallPlan> {
-        run_install(pkg, base, self.mode, Some(self), progress)
+        GameTarget::open(base.to_owned()).apply_update(pkg, self, progress)
     }
 
     fn matches_preview(&self, preview: &Self) -> bool {
@@ -271,17 +289,24 @@ pub fn install_with_mode<R: AsRef<[u8]> + Sync, P: ExtractProgress>(
     mode: InstallMode,
     progress: P,
 ) -> Result<InstallPlan> {
-    run_install(pkg, base, mode, None, progress)
+    run_install(
+        pkg,
+        &GameTarget::open(base.to_owned()),
+        mode,
+        None,
+        progress,
+    )
 }
 
 fn run_install<R: AsRef<[u8]> + Sync>(
     pkg: &Pkg<R>,
-    base: &Path,
+    target: &GameTarget,
     mode: InstallMode,
     preview: Option<&InstallPlan>,
     progress: impl ExtractProgress,
 ) -> Result<InstallPlan> {
-    let layout = Layout::open(base)?;
+    let layout = Layout::open(target.path())?;
+    target.check_complete_export(&layout, &progress)?;
     if let Some(preview) = preview {
         preview.check_target(&layout, pkg.header().content_id())?;
     }
@@ -297,8 +322,8 @@ fn run_install<R: AsRef<[u8]> + Sync>(
     }
     plan.check_space()?;
     match mode {
-        InstallMode::Separate => install_separate(pkg, layout, plan, progress),
-        InstallMode::Merge => merge::install_planned(pkg, layout, plan, progress),
+        InstallMode::Separate => install_separate(pkg, layout, plan, target, progress),
+        InstallMode::Merge => merge::install_planned(pkg, layout, plan, target, progress),
     }
 }
 
@@ -431,6 +456,7 @@ fn install_separate<R: AsRef<[u8]> + Sync>(
     pkg: &Pkg<R>,
     location: Layout,
     plan: InstallPlan,
+    target: &GameTarget,
     progress: impl ExtractProgress,
 ) -> Result<InstallPlan> {
     location.clean_uncommitted()?;
@@ -483,13 +509,7 @@ fn install_separate<R: AsRef<[u8]> + Sync>(
         storage::write_json(&stage, storage::MANIFEST, &manifest)?;
         storage::sync_dir(&stage)?;
         drop(stage);
-        if progress.is_cancelled() {
-            return Err(ExtractError::Cancelled.into());
-        }
-        // Do not interrupt the short activation sequence. Journal recovery is used
-        // if the process exits or an I/O operation fails during these renames.
-        progress.phase("Activating update");
-        location.activate(&progress)
+        location.activate(target, &progress)
     })();
     if let Err(error) = result {
         location.restore_after_error(&error, &progress)?;

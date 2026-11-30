@@ -20,7 +20,7 @@ impl OrbisApp {
                     ui.label(heading("Orbis", 18.0));
                     {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.game.is_none()
+                            if self.folder.is_none()
                                 && self.export.is_none()
                                 && ui
                                     .add_enabled(
@@ -55,7 +55,7 @@ impl OrbisApp {
             || self.package.is_some()
             || self.job.is_some()
             || self.notice.is_some()
-            || self.game.is_some()
+            || self.folder.is_some()
         {
             egui::Panel::bottom("operation-bar")
                 .resizable(false)
@@ -82,13 +82,14 @@ impl OrbisApp {
                                     |ui| self.export_settings(ui, frame),
                                 );
                             }
-                        } else if self.game.is_some() {
+                        } else if self.folder.is_some() {
                             self.game_view(ui);
                         } else {
                             self.package_view(ui, frame);
                         }
                         self.result_details(ui);
-                        if self.export.is_none() && self.game.is_none() && self.package.is_some() {
+                        if self.export.is_none() && self.folder.is_none() && self.package.is_some()
+                        {
                             self.verification_details(ui, frame);
                         }
                     });
@@ -100,7 +101,7 @@ impl OrbisApp {
         if let UpdateBase::Game(base) = &self.base {
             let base = base.clone();
             ui.label(heading("Install update", 21.0));
-            path_label(ui, &base, "Game folder: ");
+            path_label(ui, base.path(), "Game folder: ");
             if let Some(info) = &self.package {
                 path_label(ui, &info.path, "Selected PKG: ");
             }
@@ -110,7 +111,8 @@ impl OrbisApp {
                         self.choose_package(frame, UpdateBase::Game(base.clone()));
                     }
                     if ui.button("Back to game").clicked() {
-                        self.open_game(base);
+                        self.reset_package(UpdateBase::default());
+                        self.refresh_game(base);
                     }
                 });
             });
@@ -162,7 +164,7 @@ impl OrbisApp {
             ui.add_space(2.0);
             ui.label(muted(
                 ui,
-                "Drop a PlayStation 4 PKG or an extracted base game folder here.",
+                "Drop a PlayStation 4 PKG, extracted game, or Orbis export folder here.",
             ));
             ui.add_space(16.0);
             if ui
@@ -261,7 +263,9 @@ impl OrbisApp {
                 ui.label(muted(ui, "Full verification reads the package and checks stored hashes, supported HMACs, and file readability. Metadata only excludes game data. Missing checks produce an incomplete result.").size(13.0));
             }
             Action::Extract => {
-                if folder_picker(ui, frame, "Destination", &mut self.parent) {
+                if let Some(path) = folder_picker(ui, frame, "Destination", self.parent.as_deref())
+                {
+                    self.parent = Some(path);
                     self.notice = None;
                 }
                 ui.horizontal(|ui| {
@@ -301,9 +305,11 @@ impl OrbisApp {
                     self.update_target_changed();
                 }
                 ui.add_space(5.0);
-                if let UpdateBase::Pick(base) = &mut self.base
-                    && folder_picker(ui, frame, "Extracted base game", base)
+                if matches!(self.base, UpdateBase::Pick(_))
+                    && let Some(path) =
+                        folder_picker(ui, frame, "Extracted base game", self.base.path())
                 {
+                    self.base = UpdateBase::picked(path);
                     self.update_target_changed();
                 }
                 if let Some(plan) = self.update_target.preview() {
@@ -452,7 +458,7 @@ impl OrbisApp {
             self.export_footer(ui, frame);
             return;
         }
-        if self.game.is_some() {
+        if self.folder.is_some() {
             self.game_footer(ui, frame);
             return;
         }
@@ -525,6 +531,32 @@ impl OrbisApp {
             if let Some(path) = &notice.output {
                 path_label(ui, path.path(), "Output: ");
             }
+            if let NoticeKind::ExportCheck(report) = &notice.kind
+                && !report.issues.is_empty()
+            {
+                ui.label(heading(
+                    format!("File issues ({})", report.issues.len()),
+                    14.0,
+                ));
+                let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                egui::ScrollArea::vertical()
+                    .id_salt("export-issues")
+                    .max_height(220.0)
+                    .show_rows(ui, row_height, report.issues.len(), |ui, rows| {
+                        for issue in &report.issues[rows] {
+                            use orbis_cli::install::DirectoryIssueKind::*;
+                            let kind = match issue.kind {
+                                Changed => "Changed",
+                                Missing => "Missing",
+                                Unexpected => "Unexpected",
+                                WrongType => "Wrong type",
+                            };
+                            let label = format!("{kind} · {}", issue.path);
+                            ui.add(egui::Label::new(&label).truncate())
+                                .on_hover_text(&label);
+                        }
+                    });
+            }
             if !notice.details.is_empty() {
                 egui::CollapsingHeader::new("Error details")
                     .default_open(true)
@@ -587,8 +619,8 @@ pub(super) fn folder_picker(
     ui: &mut egui::Ui,
     frame: &eframe::Frame,
     label: &str,
-    path: &mut Option<PathBuf>,
-) -> bool {
+    path: Option<&Path>,
+) -> Option<PathBuf> {
     let clicked = ui
         .horizontal(|ui| {
             ui.label(heading(label, 13.0));
@@ -614,11 +646,10 @@ pub(super) fn folder_picker(
             .set_title(label)
             .pick_folder()
     {
-        *path = Some(folder);
         ui.ctx().request_repaint();
-        return true;
+        return Some(folder);
     }
-    false
+    None
 }
 
 pub(super) fn warning(ui: &mut egui::Ui, message: &str) {

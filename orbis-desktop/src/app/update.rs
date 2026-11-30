@@ -18,13 +18,13 @@ pub(super) enum UpdateTargetState {
     Unchecked,
     AwaitingPasscode,
     Rejected(InstallError),
-    Preview(Box<InstallPlan>),
+    Preview(Box<operations::UpdatePreview>),
 }
 
 impl UpdateTargetState {
     pub(super) fn preview(&self) -> Option<&InstallPlan> {
         match self {
-            Self::Preview(plan) => Some(plan),
+            Self::Preview(preview) => Some(&preview.plan),
             _ => None,
         }
     }
@@ -41,7 +41,7 @@ impl UpdateTargetState {
         base: &'a UpdateBase,
     ) -> UpdateControls<'a> {
         let step = match self {
-            Self::Preview(plan) => UpdateStep::Install(plan),
+            Self::Preview(preview) => UpdateStep::Install(&preview.plan),
             Self::Rejected(error) => UpdateStep::TargetRejected(error),
             Self::AwaitingPasscode => UpdateStep::EnterPasscode,
             Self::Unchecked => match &info.update.readiness {
@@ -215,7 +215,7 @@ impl OrbisApp {
 
     fn check_update(&mut self) {
         self.update_target = UpdateTargetState::Unchecked;
-        let (Some(info), Some(base)) = (&self.package, self.base.path().cloned()) else {
+        let (Some(info), Some(base)) = (&self.package, self.base.target().cloned()) else {
             return;
         };
         let mode = self.mode;
@@ -238,15 +238,9 @@ impl OrbisApp {
         match command {
             UpdateCommand::Check | UpdateCommand::Retry => self.check_update(),
             UpdateCommand::Install(_) => {
-                if let (Some(info), Some(base)) = (&self.package, self.base.path())
-                    && let UpdateTargetState::Preview(preview) =
-                        std::mem::take(&mut self.update_target)
+                if let UpdateTargetState::Preview(preview) = std::mem::take(&mut self.update_target)
                 {
-                    self.start(Operation::InstallUpdate {
-                        source: PackageSource::new(info.path.clone(), self.passcode.clone()),
-                        base: base.clone(),
-                        preview,
-                    });
+                    self.start(Operation::InstallUpdate(preview));
                 }
             }
             UpdateCommand::Unavailable => {}
@@ -258,7 +252,7 @@ impl OrbisApp {
 mod tests {
     use super::*;
     use crate::{common, features, operations::Outcome};
-    use orbis_cli::SilentProgress;
+    use orbis_cli::{SilentProgress, install::GameTarget};
     use std::{fs, path::Path};
 
     fn inspect(dir: &Path, bytes: &[u8]) -> Box<PackageInfo> {
@@ -279,7 +273,7 @@ mod tests {
         common::be32(&mut bytes, 0x1030, end); // PfsImageKey is truncated, PARAM.SFO is intact.
         let info = inspect(dir.path(), &bytes);
         let state = UpdateTargetState::Unchecked;
-        let picked = UpdateBase::Pick(Some(dir.path().to_owned()));
+        let picked = UpdateBase::picked(dir.path().to_owned());
         let controls = state.controls(&info, &picked);
         assert_eq!(controls.command(), UpdateCommand::Unavailable);
         let PackageGuidance::Settings {
@@ -289,7 +283,7 @@ mod tests {
         else {
             panic!("expected a damage warning and an optional inspector passcode");
         };
-        let game = UpdateBase::Game(dir.path().to_owned());
+        let game = UpdateBase::Game(GameTarget::open(dir.path().to_owned()));
         assert!(matches!(
             state.controls(&info, &game).guidance(Action::Update, false, false),
             PackageGuidance::ChooseAnotherPackage(message) if message == reason
@@ -300,7 +294,7 @@ mod tests {
     fn checking_a_locked_update_determines_whether_to_request_a_passcode_or_retry() {
         let dir = tempfile::tempdir().unwrap();
         let info = inspect(dir.path(), &features::passcoded_pkg(2));
-        let game = UpdateBase::Game(dir.path().to_owned());
+        let game = UpdateBase::Game(GameTarget::open(dir.path().to_owned()));
         for (state, command, prompt) in [
             (
                 UpdateTargetState::Unchecked,

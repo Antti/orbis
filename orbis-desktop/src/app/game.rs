@@ -3,6 +3,22 @@ use super::*;
 use crate::theme::{self, heading, muted};
 use orbis_cli::install::{InstallationStatus, SeparateRollback};
 
+pub(super) enum FolderView {
+    Uninspected(PathBuf),
+    Game(Box<GameFolder>),
+    Export(ExportTarget),
+}
+
+impl FolderView {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Uninspected(path) => path,
+            Self::Game(game) => game.target.path(),
+            Self::Export(export) => export.opened().path(),
+        }
+    }
+}
+
 pub(super) struct GameFolder {
     pub target: GameTarget,
     // A mutation invalidates the last scan even if it stops partway through.
@@ -12,21 +28,7 @@ pub(super) struct GameFolder {
 }
 
 impl GameFolder {
-    pub(super) fn new(
-        target: GameTarget,
-        status: Option<Box<InstallationStatus>>,
-        rollback: Option<SeparateRollback>,
-    ) -> Self {
-        Self {
-            target,
-            status,
-            rollback,
-            confirming_rollback: false,
-        }
-    }
-
     pub fn show(&self, ui: &mut egui::Ui) {
-        path_label(ui, &self.target.path, "");
         let Some(status) = &self.status else { return };
         let needs_attention = !status.issues.is_empty() || !status.unmanaged_directories.is_empty();
         let (mode, active) = match (status.mode, status.active_version.as_deref()) {
@@ -100,22 +102,78 @@ impl GameFolder {
 
 impl OrbisApp {
     pub(super) fn game_view(&mut self, ui: &mut egui::Ui) {
-        let target = self.game.as_ref().unwrap().target.clone();
+        let folder = self.folder.as_ref().unwrap();
+        let title = match folder {
+            FolderView::Uninspected(_) => "Selected folder",
+            FolderView::Game(_) => "Game folder",
+            FolderView::Export(_) => "Exported game",
+        };
+        let mut back = false;
+        let mut refresh = false;
         ui.horizontal(|ui| {
-            ui.label(heading("Game folder", 21.0));
+            ui.label(heading(title, 21.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(self.job.is_none() && self.notice.is_none(), |ui| {
-                    if ui.button("Back").clicked() {
-                        self.game = None;
-                        self.update_target = UpdateTargetState::Unchecked;
-                    } else if ui.button("Refresh").clicked() {
-                        self.refresh_game(target);
-                    }
+                    back = ui.button("Back").clicked();
+                    refresh = ui.button("Refresh").clicked();
                 });
             });
         });
-        if let Some(game) = &self.game {
-            game.show(ui);
+        if back {
+            self.folder = match self.folder.take() {
+                Some(FolderView::Game(game)) => game.target.export_target().map(FolderView::Export),
+                _ => None,
+            };
+            self.update_target = UpdateTargetState::Unchecked;
+            return;
+        }
+        if refresh {
+            match folder {
+                FolderView::Game(game) => self.refresh_game(game.target.clone()),
+                FolderView::Uninspected(path) => {
+                    self.start(Operation::OpenFolder(GameTarget::open(path.clone())))
+                }
+                FolderView::Export(export) => {
+                    self.start(Operation::OpenFolder(export.game_target()))
+                }
+            }
+            return;
+        }
+        path_label(ui, folder.path(), "");
+        match folder {
+            FolderView::Uninspected(_) => {}
+            FolderView::Game(game) => game.show(ui),
+            FolderView::Export(info) => {
+                ui.add_space(12.0);
+                match info.opened().summary() {
+                    Ok(summary) => {
+                        ui.label(heading(&summary.title_id, 17.0));
+                        metric(ui, "Export version", summary.version());
+                        if !summary.complete {
+                            warning(
+                                ui,
+                                "Incomplete export. The export manifest records an unfinished copy.",
+                            );
+                        }
+                        if self.job.is_none() && self.notice.is_none() {
+                            ui.label(muted(
+                                ui,
+                                "Verify files to check this copy against its export manifest.",
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        warning(
+                            ui,
+                            &format!(
+                                "Cannot read .orbis-export.json. {}",
+                                operations::Failure::from_error(error).details
+                            ),
+                        );
+                        ui.label(muted(ui, "Repair the manifest and choose Refresh to verify files. You can still check the installation and restore a managed update."));
+                    }
+                }
+            }
         }
     }
 
@@ -124,19 +182,67 @@ impl OrbisApp {
             self.reset_package(UpdateBase::default());
         }
         self.export = None;
-        self.refresh_game(GameTarget::open(base));
+        self.update_target = UpdateTargetState::Unchecked;
+        self.folder = Some(FolderView::Uninspected(base.clone()));
+        self.start(Operation::OpenFolder(GameTarget::open(base)));
     }
 
     pub(super) fn refresh_game(&mut self, target: GameTarget) {
         self.update_target = UpdateTargetState::Unchecked;
-        self.game = Some(GameFolder::new(target.clone(), None, None));
-        self.start(Operation::CheckGame { target });
+        self.set_game(target.clone(), None, None);
+        self.start(if target.opened_export().is_none() {
+            Operation::OpenFolder(target)
+        } else {
+            Operation::CheckGame { target }
+        });
+    }
+
+    pub(super) fn set_game(
+        &mut self,
+        target: GameTarget,
+        status: Option<Box<InstallationStatus>>,
+        rollback: Option<SeparateRollback>,
+    ) {
+        self.folder = Some(FolderView::Game(Box::new(GameFolder {
+            target,
+            status,
+            rollback,
+            confirming_rollback: false,
+        })));
     }
 
     pub(super) fn game_footer(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let game = self.game.as_mut().unwrap();
+        let game = match self.folder.as_mut().unwrap() {
+            FolderView::Uninspected(_) => return,
+            FolderView::Game(game) => game,
+            FolderView::Export(info) => {
+                let operation = ui
+                    .horizontal_wrapped(|ui| {
+                        let summary = info.opened().summary();
+                        if summary.is_ok() && ui.add(theme::primary("Verify files")).clicked() {
+                            Some(Operation::VerifyExport(info.clone()))
+                        } else if summary.map_or(true, |s| s.is_base_only())
+                            && ui.button("Installation status…").clicked()
+                        {
+                            Some(Operation::CheckGame {
+                                target: info.game_target(),
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .inner;
+                if let Some(operation) = operation {
+                    self.start(operation);
+                }
+                return;
+            }
+        };
+        let usable_base = game
+            .target
+            .opened_export()
+            .is_none_or(|e| e.summary().is_ok_and(|s| s.complete));
         let target = game.target.clone();
-        let base = target.path.clone();
         let state = game.status.as_ref().map(|s| (s.mode, s.pending_recovery));
         let healthy = game.status.as_ref().is_some_and(|s| {
             s.issues.is_empty() && s.unmanaged_directories.is_empty() && s.modified_files.is_empty()
@@ -174,16 +280,17 @@ impl OrbisApp {
             }
             return;
         }
+        let mut update_base = None;
+        let mut operation = None;
         ui.horizontal_wrapped(|ui| match state {
             Some((InstallMode::Separate, false)) => {
-                if healthy && ui.add(theme::primary("Install update…")).clicked() {
-                    self.choose_package(frame, UpdateBase::Game(base.clone()));
+                if usable_base && healthy && ui.add(theme::primary("Install update…")).clicked() {
+                    update_base = Some(UpdateBase::Game(game.target.clone()));
                     return;
                 }
-                if ui.button("Export this game…").clicked() {
-                    self.export = Some(tools::ExportState::from_base(base.clone()));
+                if usable_base && ui.button("Export this game…").clicked() {
+                    self.export = Some(tools::ExportState::from_base(game.target.clone()));
                 }
-                let game = self.game.as_mut().unwrap();
                 if let Some(plan) = &game.rollback {
                     let target = if plan.restores_base() {
                         "base"
@@ -205,16 +312,20 @@ impl OrbisApp {
                     "Restore base"
                 };
                 if ui.add(theme::primary(label)).clicked() {
-                    self.game.as_mut().unwrap().status = None;
-                    let operation = if pending {
+                    game.status = None;
+                    operation = Some(if pending {
                         Operation::RecoverBase { target }
                     } else {
                         Operation::RestoreBase { target }
-                    };
-                    self.start(operation);
+                    });
                 }
             }
             _ => {}
         });
+        if let Some(base) = update_base {
+            self.choose_package(frame, base);
+        } else if let Some(operation) = operation {
+            self.start(operation);
+        }
     }
 }

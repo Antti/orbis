@@ -2,6 +2,7 @@
 //! inventories before moving any originals. Recovery always restores that base;
 //! it never guesses how omissions in a later patch should be interpreted.
 use super::*;
+use crate::fs_output::directory_identity;
 use crate::inventory::{FileRecord, hash_file};
 use std::collections::BTreeMap;
 use storage::{exists, read_json, sync_dir, write_json};
@@ -131,7 +132,7 @@ pub(super) fn status(
     let mut issues = Vec::new();
     if pending_recovery {
         issues.push("interrupted merge; run recover --base <DIR> to restore the base".into());
-    } else if let Err(e) = verify(&layout, &dir, &manifest, true, progress) {
+    } else if let Err(e) = verify(&layout, &dir, &manifest, MergeState::Committed, progress) {
         if progress.is_cancelled() {
             return Err(e);
         }
@@ -226,6 +227,7 @@ pub(super) fn install_planned<R: AsRef<[u8]> + Sync>(
     pkg: &Pkg<R>,
     layout: Layout,
     plan: InstallPlan,
+    target: &GameTarget,
     progress: impl ExtractProgress,
 ) -> Result<InstallPlan> {
     cleanup(&layout)?;
@@ -313,12 +315,13 @@ pub(super) fn install_planned<R: AsRef<[u8]> + Sync>(
         sync_dir(&incoming)?;
         sync_dir(&originals)?;
         sync_dir(&stage)?;
-        cancelled(&progress)?;
         drop(incoming);
         drop(originals);
         drop(stage);
-        exclusive_move(root, PREPARING.as_ref(), root, ACTIVE.as_ref())?;
-        sync_dir(root)?;
+        layout.begin_install(target, &progress, || {
+            exclusive_move(root, PREPARING.as_ref(), root, ACTIVE.as_ref())?;
+            sync_dir(root)
+        })?;
         checkpoint("journal");
         let (dir, manifest) = load(&layout)?;
         apply(&layout, &dir, &manifest, &progress)?;
@@ -331,7 +334,8 @@ pub(super) fn install_planned<R: AsRef<[u8]> + Sync>(
         Ok(())
     })();
     if let Err(error) = result {
-        if let Err(recovery) = recover(&layout, None, &NonCancelling(&progress)) {
+        let recovery = recover_pending(&layout, target, &progress).and_then(|_| cleanup(&layout));
+        if let Err(recovery) = recovery {
             return Err(invalid(format!(
                 "{error}; automatic restoration could not finish: {recovery}. Keep the game closed and run recover --base <DIR>"
             )));
@@ -452,15 +456,26 @@ enum FileState {
     Published,
 }
 
+struct VerifiedFiles {
+    base: Dir,
+    states: Vec<FileState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeState {
+    Committed,
+    Interrupted,
+}
+
 /// Validate the complete transaction before changing anything during restoration.
 /// Incoming/original presence distinguishes every point between the two renames.
 fn verify(
     layout: &Layout,
     dir: &Dir,
     manifest: &MergeManifest,
-    committed: bool,
+    merge: MergeState,
     progress: &impl ExtractProgress,
-) -> Result<Vec<FileState>> {
+) -> Result<VerifiedFiles> {
     let base = layout.base_dir()?;
     let incoming = checked_dir(dir, Path::new("incoming"))?;
     let originals = checked_dir(dir, Path::new("originals"))?;
@@ -473,17 +488,17 @@ fn verify(
         let has_incoming = exists(&incoming, path)?;
         let has_original = exists(&originals, path)?;
         let has_base = exists(&base, path)?;
-        let state = match (&file.before, has_original, has_incoming, has_base) {
-            (Some(before), false, true, true) if !committed => {
+        let state = match (merge, &file.before, has_original, has_incoming, has_base) {
+            (MergeState::Interrupted, Some(before), false, true, true) => {
                 require_record(&base, before, &mut buffer, progress)?;
                 FileState::Original
             }
-            (None, false, true, false) if !committed => FileState::Original,
-            (Some(before), true, true, false) if !committed => {
+            (MergeState::Interrupted, None, false, true, false) => FileState::Original,
+            (MergeState::Interrupted, Some(before), true, true, false) => {
                 require_record(&originals, before, &mut buffer, progress)?;
                 FileState::BackedUp
             }
-            (before, backup, false, true) if before.is_some() == backup => {
+            (_, before, backup, false, true) if before.is_some() == backup => {
                 require_record(&base, &file.after, &mut buffer, progress)?;
                 if let Some(before) = before {
                     require_record(&originals, before, &mut buffer, progress)?;
@@ -531,37 +546,75 @@ fn verify(
             return Err(invalid("merge metadata differs from its manifest"));
         }
     }
-    Ok(states)
+    Ok(VerifiedFiles { base, states })
+}
+
+fn restore_files(
+    layout: &Layout,
+    target: &GameTarget,
+    merge: MergeState,
+    progress: &impl ExtractProgress,
+) -> Result<()> {
+    let (dir, manifest) = load(layout)?;
+    manifest.check_update(target.update.as_ref())?;
+    let verified = verify(layout, &dir, &manifest, merge, progress)?;
+
+    // Confirm the selection after hashing and use the verified directory for every move.
+    let current = layout.base_dir()?;
+    if directory_identity(&current)? != directory_identity(&verified.base)? {
+        return Err(invalid(
+            "The game folder changed. Refresh it before restoring.",
+        ));
+    }
+    target
+        .folder
+        .installation_completion(|| Ok(current), progress)?;
+    if merge == MergeState::Committed {
+        cancelled(progress)?;
+        write_json(&dir, "pending.json", &Pending::Restore)?;
+        checkpoint("restore-journal");
+    }
+    restore_checked(layout, dir, &manifest, verified, &NonCancelling(progress))
 }
 
 pub(super) fn restore(
     layout: &Layout,
-    update: Option<&ContentId>,
+    target: &GameTarget,
     progress: &impl ExtractProgress,
 ) -> Result<()> {
-    let (dir, manifest) = load(layout)?;
-    manifest.check_update(update)?;
-    let states = verify(layout, &dir, &manifest, true, progress)?;
-    cancelled(progress)?;
-    write_json(&dir, "pending.json", &Pending::Restore)?;
-    checkpoint("restore-journal");
-    restore_checked(layout, dir, &manifest, states, &NonCancelling(progress))?;
+    restore_files(layout, target, MergeState::Committed, progress)?;
     cleanup(layout)
+}
+
+fn recover_pending(
+    layout: &Layout,
+    target: &GameTarget,
+    progress: &impl ExtractProgress,
+) -> Result<bool> {
+    if !pending(layout)? {
+        return Ok(false);
+    }
+    restore_files(
+        layout,
+        target,
+        MergeState::Interrupted,
+        &NonCancelling(progress),
+    )?;
+    Ok(true)
 }
 
 pub(super) fn recover(
     layout: &Layout,
-    update: Option<&ContentId>,
+    target: &GameTarget,
     progress: &impl ExtractProgress,
 ) -> Result<()> {
-    if present(layout)? && pending(layout)? {
-        let progress = NonCancelling(progress);
-        let (dir, manifest) = load(layout)?;
-        manifest.check_update(update)?;
-        let states = verify(layout, &dir, &manifest, false, &progress)?;
-        restore_checked(layout, dir, &manifest, states, &progress)?;
-    } else if update.is_some() {
-        return Err(invalid("this game has no interrupted merge to recover"));
+    if !recover_pending(layout, target, progress)? {
+        if target.update.is_some() {
+            return Err(invalid("this game has no interrupted merge to recover"));
+        }
+        target
+            .folder
+            .installation_completion(|| layout.base_dir(), progress)?;
     }
     cleanup(layout)
 }
@@ -569,10 +622,10 @@ fn restore_checked(
     layout: &Layout,
     dir: Dir,
     manifest: &MergeManifest,
-    states: Vec<FileState>,
+    verified: VerifiedFiles,
     progress: &impl ExtractProgress,
 ) -> Result<()> {
-    let base = layout.base_dir()?;
+    let VerifiedFiles { base, states } = verified;
     let incoming = checked_dir(&dir, Path::new("incoming"))?;
     let originals = checked_dir(&dir, Path::new("originals"))?;
     progress.phase("Restoring original game files");

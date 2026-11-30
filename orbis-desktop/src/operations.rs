@@ -99,6 +99,13 @@ impl UpdatePackage {
 }
 
 #[derive(Debug)]
+pub struct UpdatePreview {
+    source: PackageSource,
+    base: install::GameTarget,
+    pub plan: install::InstallPlan,
+}
+
+#[derive(Debug)]
 pub enum Operation {
     Inspect(PackageSource),
     Verify {
@@ -106,11 +113,13 @@ pub enum Operation {
         metadata_only: bool,
     },
     PreviewExport {
-        base: PathBuf,
+        base: install::GameTarget,
         output: PathBuf,
         resume: bool,
     },
     Export(Box<install::ExportPreview>),
+    VerifyExport(install::ExportTarget),
+    OpenFolder(install::GameTarget),
     Extract {
         source: PackageSource,
         output: PathBuf,
@@ -118,7 +127,7 @@ pub enum Operation {
     },
     PreviewUpdate {
         package: UpdatePackage,
-        base: PathBuf,
+        base: install::GameTarget,
         mode: install::InstallMode,
     },
     CheckGame {
@@ -134,11 +143,7 @@ pub enum Operation {
     RecoverBase {
         target: install::GameTarget,
     },
-    InstallUpdate {
-        source: PackageSource,
-        base: PathBuf,
-        preview: Box<install::InstallPlan>,
-    },
+    InstallUpdate(Box<UpdatePreview>),
 }
 
 impl Operation {
@@ -148,10 +153,11 @@ impl Operation {
             Self::Verify { .. } => "Verifying package",
             Self::PreviewExport { .. } => "Checking export",
             Self::Export(_) => "Exporting merged game",
+            Self::VerifyExport(_) => "Verifying exported files",
             Self::Extract { .. } => "Extracting package",
             Self::PreviewUpdate { .. } => "Checking update",
-            Self::InstallUpdate { .. } => "Installing update",
-            Self::CheckGame { .. } => "Checking game folder",
+            Self::InstallUpdate(_) => "Installing update",
+            Self::CheckGame { .. } | Self::OpenFolder(_) => "Checking game folder",
             Self::RestoreBase { .. } => "Restoring base game",
             Self::RollbackSeparate { .. } => "Rolling back separate update",
             Self::RecoverBase { .. } => "Recovering game folder",
@@ -175,13 +181,19 @@ impl Operation {
             Self::PreviewUpdate { .. } => {
                 "Use a newer full-file update PKG with the same title and content IDs as the base game."
             }
-            Self::CheckGame { .. } => {
-                "Choose the extracted base game folder containing sce_sys/param.sfo. For an interrupted merge, choose the original game folder."
+            Self::CheckGame { target } if target.opened_export().is_some() => {
+                "To select a changed folder, use Refresh on the Exported game screen. From Game folder, choose Back first."
+            }
+            Self::CheckGame { .. } | Self::OpenFolder(_) => {
+                "Choose an extracted base game or a folder with its .orbis-export.json manifest. For an interrupted merge, choose the original game folder."
+            }
+            Self::VerifyExport(_) => {
+                "Check that the export drive is connected. If the folder changed, refresh it and try again."
             }
             Self::RollbackSeparate { .. } => {
                 "Keep the emulator closed. Refresh the game folder to check the installed version and available rollback target."
             }
-            Self::InstallUpdate { .. } | Self::RestoreBase { .. } | Self::RecoverBase { .. } => {
+            Self::InstallUpdate(_) | Self::RestoreBase { .. } | Self::RecoverBase { .. } => {
                 "Keep the emulator closed and retain the backup folder beside your game. Open the game folder to check its status or recover an interrupted merge."
             }
         }
@@ -192,6 +204,12 @@ impl Operation {
 pub enum OutputFolder {
     Directory(PathBuf),
     ExtractedGame(PathBuf),
+}
+
+#[derive(Debug)]
+pub enum CheckedExport {
+    Opened(install::ExportTarget),
+    Created(install::ExportReport),
 }
 
 impl OutputFolder {
@@ -205,10 +223,15 @@ impl OutputFolder {
 #[derive(Debug)]
 pub enum Outcome {
     Inspected(Box<PackageInfo>),
-    UpdateTarget(std::result::Result<(), install::InstallError>),
+    UpdateTarget(std::result::Result<install::GameTarget, install::InstallError>),
     Verified(Box<VerificationReport>),
     ExportPreview(Box<install::ExportPreview>),
-    Preview(install::InstallPlan),
+    ExportOpened(install::ExportTarget),
+    ExportVerified {
+        export: CheckedExport,
+        report: install::DirectoryReport,
+    },
+    Preview(Box<UpdatePreview>),
     GameStatus {
         target: install::GameTarget,
         status: Box<install::InstallationStatus>,
@@ -315,37 +338,38 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             output,
             resume,
         } => Ok(Outcome::ExportPreview(Box::new(
-            install::ExportPreview::new(&base, &output, resume, progress)?,
+            install::ExportPreview::from_target(base, &output, resume, progress)?,
         ))),
         Operation::Export(preview) => export(&preview, progress),
+        Operation::VerifyExport(mut opened) => Ok(Outcome::ExportVerified {
+            report: opened.verify(progress)?,
+            export: CheckedExport::Opened(opened),
+        }),
+        Operation::OpenFolder(target) => {
+            let target = target.rediscover_export(progress)?;
+            match target.export_target() {
+                Some(export) => Ok(Outcome::ExportOpened(export)),
+                None => check_game(target, progress),
+            }
+        }
         Operation::PreviewUpdate {
             package,
             base,
             mode,
         } => preview_update(package, base, mode, progress),
-        Operation::InstallUpdate {
-            source,
-            base,
-            preview,
-        } => {
-            let pkg = source.open_filesystem(Some((&base, preview.mode)), progress)?;
-            let target = install::GameTarget::for_update(&base, *pkg.header().content_id())?;
-            let plan = preview.apply(&pkg, &target.path, progress)?;
+        Operation::InstallUpdate(preview) => {
+            let UpdatePreview { source, base, plan } = *preview;
+            let pkg = source.open_filesystem(Some((base.path(), plan.mode)), progress)?;
+            let target = base.with_update(*pkg.header().content_id(), progress)?;
+            let plan = target.apply_update(&pkg, &plan, progress)?;
             Ok(Outcome::UpdateInstalled {
                 target,
                 plan: Box::new(plan),
             })
         }
-        Operation::CheckGame { target } => {
-            let (status, rollback) = target.status_with_rollback(progress)?;
-            Ok(Outcome::GameStatus {
-                target,
-                status: Box::new(status),
-                rollback,
-            })
-        }
+        Operation::CheckGame { target } => check_game(target, progress),
         Operation::RollbackSeparate { target, plan } => {
-            plan.apply(&target.path, progress)?;
+            plan.apply(target.path(), progress)?;
             Ok(Outcome::GameChanged {
                 target,
                 title: "Rollback complete",
@@ -371,14 +395,24 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
     }
 }
 
+fn check_game(mut target: install::GameTarget, progress: &impl ExtractProgress) -> Result<Outcome> {
+    let (status, rollback) = target.refresh_status(progress)?;
+    Ok(Outcome::GameStatus {
+        target,
+        status: Box::new(status),
+        rollback,
+    })
+}
+
 fn preview_update(
     package: UpdatePackage,
-    base: PathBuf,
+    base: install::GameTarget,
     mode: install::InstallMode,
     progress: &impl ExtractProgress,
 ) -> Result<Outcome> {
     // A merged game can be recovered even if the selected package is no longer available.
-    let target = install::GameTarget::for_update(&base, package.content_id())?;
+    let base = base.bind_export(progress)?;
+    let target = base.clone().with_update(package.content_id(), progress)?;
     match target.merged_status(progress) {
         Ok(Some(status)) => {
             return Ok(Outcome::GameStatus {
@@ -394,20 +428,20 @@ fn preview_update(
         Ok(None) => {}
     }
 
-    match package {
-        UpdatePackage::Locked(update) => Ok(Outcome::UpdateTarget(
-            update.check_target(&target.path, mode),
-        )),
-        UpdatePackage::Readable { source, .. } => {
-            let pkg = source.open_filesystem(Some((&target.path, mode)), progress)?;
-            Ok(Outcome::Preview(install::plan_with_mode(
-                &pkg,
-                &target.path,
-                mode,
-                progress,
-            )?))
+    // An interrupted export may lack PARAM.SFO. Recheck after planning in case the folder changes.
+    target.validate_complete_export(progress)?;
+    let outcome = match package {
+        UpdatePackage::Locked(update) => {
+            Outcome::UpdateTarget(update.check_target(target.path(), mode).map(|()| base))
         }
-    }
+        UpdatePackage::Readable { source, .. } => {
+            let pkg = source.open_filesystem(Some((target.path(), mode)), progress)?;
+            let plan = install::plan_with_mode(&pkg, target.path(), mode, progress)?;
+            Outcome::Preview(Box::new(UpdatePreview { source, base, plan }))
+        }
+    };
+    target.validate_complete_export(progress)?;
+    Ok(outcome)
 }
 
 fn export(preview: &install::ExportPreview, progress: &impl ExtractProgress) -> Result<Outcome> {
@@ -418,31 +452,9 @@ fn export(preview: &install::ExportPreview, progress: &impl ExtractProgress) -> 
             output: exported.report().destination.clone(),
             source,
         })?;
-    let exported = exported.into_report();
-    let incomplete = !checked.complete || !checked.issues.is_empty();
-    Ok(Outcome::Finished {
-        title: if incomplete {
-            "Export verification failed"
-        } else {
-            "Export complete and verified"
-        }
-        .into(),
-        message: if incomplete {
-            format!(
-                "The exported directory has {} verification issues. Preserve it and review it with verify-dir before use.",
-                checked.issues.len()
-            )
-        } else {
-            format!(
-                "{} version {}: {} files ({}), verified against the export manifest. The base and installed update were preserved.",
-                exported.title_id,
-                exported.app_version,
-                checked.checked_files,
-                human_size(exported.bytes)
-            )
-        },
-        output: OutputFolder::Directory(exported.destination),
-        incomplete,
+    Ok(Outcome::ExportVerified {
+        export: CheckedExport::Created(exported.into_report()),
+        report: checked,
     })
 }
 

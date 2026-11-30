@@ -1,6 +1,5 @@
-use super::{storage::RollbackTarget, *};
+use super::{status::ExportSelection, storage::RollbackTarget, *};
 use crate::fs_output::directory_identity;
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct VerifiedUpdate {
@@ -11,11 +10,10 @@ pub(super) struct VerifiedUpdate {
 impl VerifiedUpdate {
     pub(super) fn from_manifest(manifest: Manifest) -> Result<Self> {
         // The manifest includes the game identity and ordered paths, sizes and file hashes.
-        let mut hash = Sha256::new();
-        serde_json::to_writer(&mut hash, &manifest)?;
+        let fingerprint = crate::inventory::fingerprint(&manifest)?;
         Ok(Self {
             version: manifest.app_version,
-            fingerprint: hash.finalize().into(),
+            fingerprint,
         })
     }
 }
@@ -28,6 +26,7 @@ pub struct SeparateRollback {
     base_version: String,
     active: VerifiedUpdate,
     previous: Option<VerifiedUpdate>,
+    export: ExportSelection,
 }
 
 impl SeparateRollback {
@@ -37,6 +36,7 @@ impl SeparateRollback {
         base_version: String,
         active: VerifiedUpdate,
         previous: Option<Manifest>,
+        export: ExportSelection,
     ) -> Result<Self> {
         Ok(Self {
             base_path: layout.parent_path.join(&layout.base),
@@ -44,6 +44,7 @@ impl SeparateRollback {
             base_version,
             active,
             previous: previous.map(VerifiedUpdate::from_manifest).transpose()?,
+            export,
         })
     }
 
@@ -88,7 +89,7 @@ pub fn rollback_with_progress<P: ExtractProgress>(base: &Path, progress: P) -> R
     let location = Layout::open_for_write(base)?;
     location.require_recovered()?;
     if merge::present(&location)? {
-        return merge::restore(&location, None, &progress);
+        return merge::restore(&location, &GameTarget::open(base.to_owned()), &progress);
     }
     rollback_separate(&location, None, &progress)
 }
@@ -136,6 +137,9 @@ fn rollback_separate(
                 "The installation needs attention. Refresh the game folder to review its status.",
             ));
         }
+        expected
+            .export
+            .installation_completion(|| location.base_dir(), progress)?;
     }
     if progress.is_cancelled() {
         return Err(ExtractError::Cancelled.into());

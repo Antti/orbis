@@ -10,6 +10,7 @@ struct UpdateSource {
 pub(super) struct PreparedExport {
     metadata: AppMetadata,
     base: Dir,
+    base_inventory: Option<(PathBuf, ExportManifest)>,
     update: Option<UpdateSource>,
     pub entries: BTreeMap<String, Entry>,
     pub report: ExportReport,
@@ -18,17 +19,46 @@ pub(super) struct PreparedExport {
 impl PreparedExport {
     pub fn new(
         location: &storage::Layout,
+        selected: Option<&OpenedExport>,
         destination: PathBuf,
         progress: &impl ExtractProgress,
     ) -> Result<Self> {
         location.require_recovered()?;
-        let (base, metadata) = location.original_base()?;
+        let base = location.original_base_dir()?;
+        // An interrupted export can have a manifest before it has a PARAM.SFO.
+        let base_inventory = match selected {
+            Some(export) => Some((
+                export.path().to_owned(),
+                export.require_complete(&base, progress)?,
+            )),
+            None => None,
+        };
+        let metadata = storage::base_game_metadata(&base)?;
         let update = location
             .open_active_manifest(&location.state()?)?
             .map(|(dir, manifest)| UpdateSource { dir, manifest });
         progress.phase("Planning merged export");
         let mut entries = BTreeMap::new();
-        scan(&base, Layer::Base, &mut entries, progress)?;
+        if let Some((_, manifest)) = &base_inventory {
+            for (path, directory, bytes) in manifest
+                .directories
+                .iter()
+                .map(|p| (p, true, 0))
+                .chain(manifest.files.iter().map(|f| (&f.path, false, f.bytes)))
+            {
+                entries.insert(
+                    path.to_ascii_lowercase(),
+                    Entry {
+                        path: path.clone(),
+                        layer: Layer::Base,
+                        directory,
+                        bytes,
+                    },
+                );
+            }
+        } else {
+            scan(&base, Layer::Base, &mut entries, progress)?;
+        }
         if let Some(update) = &update {
             storage::validate_manifest_metadata(&update.dir, &update.manifest, &metadata)?;
             scan(&update.dir, Layer::Update, &mut entries, progress)?;
@@ -55,6 +85,7 @@ impl PreparedExport {
         Ok(Self {
             metadata,
             base,
+            base_inventory,
             update,
             entries,
             report,
@@ -143,11 +174,33 @@ impl PreparedExport {
     }
 
     pub fn source_manifest(&self, progress: &impl ExtractProgress) -> Result<ExportManifest> {
+        // A separate update may hide a missing or changed base file. Verify the original
+        // inventory first, then reuse its hashes for the base files in the merged output.
+        let mut verified_base = BTreeMap::new();
+        if let Some((path, manifest)) = &self.base_inventory {
+            let report = super::super::directory::VerificationTarget::Selected(path)
+                .verify(&self.base, manifest, progress)?;
+            if let Some(issue) = report.issues.first() {
+                return Err(invalid(format!(
+                    "Selected export: {} ({}). Choose Verify files for the full report.",
+                    issue.path, issue.kind
+                )));
+            }
+            verified_base.extend(manifest.files.iter().map(|f| (f.path.as_str(), f)));
+        }
         progress.phase("Hashing export sources");
         progress.bytes_total(self.report.bytes);
         let mut files = Vec::new();
         let mut buffer = vec![0u8; 1024 * 1024];
         for entry in self.files() {
+            check_cancelled(progress)?;
+            if entry.layer == Layer::Base
+                && let Some(&record) = verified_base.get(entry.path.as_str())
+            {
+                files.push(record.clone());
+                progress.bytes_processed(entry.bytes);
+                continue;
+            }
             let (source, expected) = self.source(entry)?;
             let record = crate::inventory::hash_file(source, &entry.path, &mut buffer, progress)?;
             if record.bytes != entry.bytes || expected.is_some_and(|expected| expected != &record) {

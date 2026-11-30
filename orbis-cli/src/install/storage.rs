@@ -173,22 +173,15 @@ impl Layout {
         Ok(self.parent.open_dir(&self.base)?)
     }
     pub fn base_metadata(&self) -> Result<AppMetadata> {
-        Ok(self.original_base()?.1)
+        base_game_metadata(&self.original_base_dir()?)
     }
-    pub fn original_base(&self) -> Result<(Dir, AppMetadata)> {
+    pub fn original_base_dir(&self) -> Result<Dir> {
         if super::merge::present(self)? {
             return Err(invalid(
                 "this game has a merged update; restore the base with rollback --base <DIR> before installing or exporting",
             ));
         }
-        let dir = self.base_dir()?;
-        let result = app_metadata(&dir)?;
-        if result.category != "gd" {
-            return Err(invalid(
-                "base PARAM.SFO CATEGORY must be gd; provide the original base directory",
-            ));
-        }
-        Ok((dir, result))
+        self.base_dir()
     }
     pub fn state(&self) -> Result<State> {
         let state = match &self.root {
@@ -309,6 +302,15 @@ pub(super) fn write_json(dir: &Dir, name: &str, value: &impl Serialize) -> Resul
 }
 pub(super) fn sync_dir(dir: &Dir) -> Result<()> {
     Ok(crate::inventory::sync_dir(dir)?)
+}
+pub(super) fn base_game_metadata(dir: &Dir) -> Result<AppMetadata> {
+    let metadata = app_metadata(dir)?;
+    if metadata.category != "gd" {
+        return Err(invalid(
+            "base PARAM.SFO CATEGORY must be gd; provide the original base directory",
+        ));
+    }
+    Ok(metadata)
 }
 pub(super) fn app_metadata(dir: &Dir) -> Result<AppMetadata> {
     require_directory(dir, "sce_sys")?;

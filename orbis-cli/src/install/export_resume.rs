@@ -106,14 +106,14 @@ pub(super) fn inspect_remaining(
     let (existing_dir, missing): (_, BTreeSet<String>) = if storage::exists(parent, name)? {
         storage::require_directory(parent, name)?;
         let dir = parent.open_dir(name)?;
-        let mut previous = directory::read_manifest(&dir)?;
+        let mut previous = directory::read_manifest(&dir, progress)?;
         previous.complete = false;
         if &previous != manifest {
             return Err(invalid(
                 "resume sources or manifest changed; choose a new output directory",
             ));
         }
-        let verification = directory::verify_open_directory(&dir, manifest, progress)?;
+        let verification = directory::verify_files(&dir, manifest, progress)?;
         if let Some(issue) = verification
             .issues
             .iter()

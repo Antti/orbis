@@ -17,8 +17,21 @@ struct Journal {
 }
 
 impl Layout {
-    fn journal(&self, operation: Operation) -> Result<State> {
-        let before = self.state()?;
+    /// Recheck the selected game under the write lock before either journal
+    /// authorizes changes to the game or its active update.
+    pub(super) fn begin_install(
+        &self,
+        target: &GameTarget,
+        progress: &impl ExtractProgress,
+        publish_journal: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        progress.phase("Activating update");
+        target.check_complete_export(self, progress)?;
+        crate::inventory::check_cancelled(progress)?;
+        publish_journal()
+    }
+
+    fn journal(&self, operation: Operation, before: &State) -> Result<()> {
         write_json(
             self.manager()?,
             "journal.json",
@@ -28,8 +41,7 @@ impl Layout {
                 before: before.clone(),
             },
         )?;
-        checkpoint("journal")?;
-        Ok(before)
+        checkpoint("journal")
     }
     fn sync_renames(&self) -> Result<()> {
         sync_dir(self.manager()?)?;
@@ -60,9 +72,12 @@ impl Layout {
         let _ = self.clean_uncommitted();
         Ok(())
     }
-    pub fn activate<P: ExtractProgress>(&self, progress: &P) -> Result<()> {
+    pub fn activate<P: ExtractProgress>(&self, target: &GameTarget, progress: &P) -> Result<()> {
         let root = self.manager()?;
-        let before = self.journal(Operation::Install)?;
+        let before = self.state()?;
+        self.begin_install(target, progress, || {
+            self.journal(Operation::Install, &before)
+        })?;
         if exists(root, "previous")? {
             require_directory(root, "previous")?;
             root.rename("previous", root, "retired")?;
@@ -92,7 +107,9 @@ impl Layout {
     }
     pub fn rollback_transaction<P: ExtractProgress>(&self, progress: &P) -> Result<()> {
         let root = self.manager()?;
-        let before = self.journal(Operation::Rollback)?;
+        let before = self.state()?;
+        crate::inventory::check_cancelled(progress)?;
+        self.journal(Operation::Rollback, &before)?;
         self.parent.rename(&self.active, root, "retired")?;
         self.sync_renames()?;
         checkpoint("retired")?;

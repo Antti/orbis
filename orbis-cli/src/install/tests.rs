@@ -23,6 +23,83 @@ fn manager(base: &Path) -> PathBuf {
 }
 
 #[test]
+fn activation_rechecks_the_target_and_cancellation_before_journaling() {
+    struct Cancelled;
+    impl ExtractProgress for Cancelled {
+        fn is_cancelled(&self) -> bool {
+            true
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let target = GameTarget::open(base.clone())
+        .bind_export(&SilentProgress)
+        .unwrap();
+    let layout = Layout::open_for_write(&base).unwrap();
+    let journal = manager(&base).join("journal.json");
+    fs::create_dir(layout.stage_path()).unwrap();
+    fs::write(layout.stage_path().join("new.txt"), b"STAGED").unwrap();
+
+    let error = layout.activate(&target, &Cancelled).unwrap_err();
+    assert!(error.is_cancelled());
+    assert!(!journal.exists());
+    assert!(!active(&base).exists());
+
+    let manifest = base.join(directory::MANIFEST);
+    fs::write(&manifest, b"{}").unwrap();
+    let error = layout.activate(&target, &SilentProgress).unwrap_err();
+    assert!(
+        error.to_string().contains("export manifest appeared"),
+        "{error}"
+    );
+    assert!(!journal.exists());
+    assert!(!active(&base).exists());
+
+    fs::remove_file(manifest).unwrap();
+    layout.activate(&target, &SilentProgress).unwrap();
+    assert_eq!(fs::read(active(&base).join("new.txt")).unwrap(), b"STAGED");
+}
+
+#[test]
+fn both_install_modes_discard_staging_when_a_manifest_appears_before_publication() {
+    struct AddManifest(PathBuf);
+    impl ExtractProgress for AddManifest {
+        fn phase(&self, name: &str) {
+            if name == "Activating update" {
+                fs::write(&self.0, b"{}").unwrap();
+            }
+        }
+    }
+
+    for mode in [InstallMode::Separate, InstallMode::Merge] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = base_game(temp.path());
+        let target = GameTarget::open(base.clone())
+            .bind_export(&SilentProgress)
+            .unwrap();
+        let pkg = package("01.12", "new.txt");
+        let plan = plan_with_mode(&pkg, &base, mode, SilentProgress).unwrap();
+        let sfo = base.join("sce_sys/param.sfo");
+        let original = fs::read(&sfo).unwrap();
+
+        let error = target
+            .apply_update(&pkg, &plan, AddManifest(base.join(directory::MANIFEST)))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("export manifest appeared"),
+            "{mode:?}: {error}"
+        );
+        assert_eq!(fs::read(sfo).unwrap(), original);
+        assert!(!base.join("new.txt").exists());
+        assert!(!active(&base).exists());
+        for name in ["journal.json", "staging", "merge", "merge-preparing"] {
+            assert!(!manager(&base).join(name).exists(), "{mode:?} left {name}");
+        }
+    }
+}
+
+#[test]
 fn confirming_a_preview_rejects_a_different_target_before_creating_state() {
     for mode in [InstallMode::Separate, InstallMode::Merge] {
         let tmp = tempfile::tempdir().unwrap();
@@ -206,6 +283,37 @@ fn confirmed_rollback_rejects_a_redirected_game_folder_symlink() {
 }
 
 #[test]
+fn rollback_preserves_the_update_and_restore_point_when_a_manifest_appears() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = base_game(tmp.path());
+    let previous = package("01.09", "update.txt");
+    let current = package("01.12", "update.txt");
+    install(&previous, &base, SilentProgress).unwrap();
+    install(&current, &base, SilentProgress).unwrap();
+    let target = GameTarget::open(base.clone())
+        .rediscover_export(&SilentProgress)
+        .unwrap();
+    let (_, selected_offer) = target.status_with_rollback(&SilentProgress).unwrap();
+    let (_, path_offer) = status_with_rollback(&base, SilentProgress).unwrap();
+    fs::write(base.join(directory::MANIFEST), b"{").unwrap();
+
+    for offer in [selected_offer, path_offer] {
+        let error = offer.unwrap().apply(&base, SilentProgress).unwrap_err();
+        assert!(
+            error.to_string().contains("export manifest appeared"),
+            "{error}"
+        );
+    }
+    assert_eq!(version(&base), "01.12");
+    let refreshed = target.rediscover_export(&SilentProgress).unwrap();
+    let (status, offer) = refreshed.status_with_rollback(&SilentProgress).unwrap();
+    assert_eq!(status.rollback_version.as_deref(), Some("01.09"));
+    assert!(!status.pending_recovery);
+    offer.unwrap().apply(&base, SilentProgress).unwrap();
+    assert_eq!(version(&base), "01.09");
+}
+
+#[test]
 fn confirmed_rollback_rejects_a_replacement_game_directory_at_the_same_path() {
     let tmp = tempfile::tempdir().unwrap();
     let base = base_game(tmp.path());
@@ -354,15 +462,15 @@ fn refuses_unmanaged_modified_and_conflicting_updates() {
     assert!(plan(&package("01.02", "next"), &base).is_err());
 }
 
-struct CancelOnFiles(AtomicBool);
-impl ExtractProgress for CancelOnFiles {
+struct CancelOnPhase(&'static str, AtomicBool);
+impl ExtractProgress for CancelOnPhase {
     fn phase(&self, phase: &str) {
-        if phase == "Extracting filesystem" {
-            self.0.store(true, Ordering::Relaxed);
+        if phase == self.0 {
+            self.1.store(true, Ordering::Relaxed);
         }
     }
     fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.1.load(Ordering::Relaxed)
     }
 }
 #[test]
@@ -370,20 +478,17 @@ fn cancellation_and_corruption_preserve_active_update() {
     let tmp = tempfile::tempdir().unwrap();
     let base = base_game(tmp.path());
     install(&package("01.01", "old"), &base, SilentProgress).unwrap();
-    let error = install(
-        &package("01.02", "next"),
-        &base,
-        CancelOnFiles(AtomicBool::new(false)),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        InstallError::Extract {
-            source: ExtractError::Cancelled
-        }
-    ));
-    assert_eq!(version(&base), "01.01");
-    assert!(!manager(&base).join("staging").exists());
+    for phase in ["Extracting filesystem", "Activating update"] {
+        let error = install(
+            &package("01.02", "next"),
+            &base,
+            CancelOnPhase(phase, AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(error.is_cancelled());
+        assert_eq!(version(&base), "01.01");
+        assert!(!manager(&base).join("staging").exists());
+    }
 
     // A malformed PFSC data block is readable during planning but fails extraction.
     let compressed = pfsc(4096, 4096, 4, &[80, 90]).0;

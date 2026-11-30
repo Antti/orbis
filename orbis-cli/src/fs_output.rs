@@ -265,6 +265,69 @@ pub(crate) fn directory_identity(dir: &Dir) -> io::Result<(u64, u64)> {
     file_identity(&File::from_std(dir.try_clone()?.into_std_file()))
 }
 
+/// Keeps the selected directory alive while its pathname can be moved or reused.
+#[derive(Debug)]
+pub(crate) struct PinnedDirectory(File);
+
+impl PinnedDirectory {
+    pub(crate) fn new(dir: &Dir) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        let file = dir.try_clone()?.into_std_file();
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+            // cap-std denies delete sharing during traversal. Keep a separate
+            // handle with std's default delete sharing so idle selections can move.
+            let path = winx::file::get_file_path(&dir.try_clone()?.into_std_file())?;
+            std::fs::File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?
+        };
+        Ok(Self(File::from_std(file)))
+    }
+
+    pub(crate) fn matches(&self, dir: &Dir) -> io::Result<bool> {
+        Ok(is_linked(&self.0)? && file_identity(&self.0)? == directory_identity(dir)?)
+    }
+}
+
+#[cfg(unix)]
+fn is_linked(file: &File) -> io::Result<bool> {
+    use cap_std::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() != 0)
+}
+
+#[cfg(windows)]
+fn is_linked(file: &File) -> io::Result<bool> {
+    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = MaybeUninit::<FILE_STANDARD_INFO>::uninit();
+    // The handle is live, and a successful call initializes the entire buffer.
+    unsafe {
+        if GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let info = info.assume_init();
+        Ok(info.DeletePending == 0 && info.NumberOfLinks != 0)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_linked(_file: &File) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 fn directory_still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> bool {
     parent
         .symlink_metadata(path)
@@ -286,14 +349,14 @@ fn still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> bool {
 }
 
 #[cfg(unix)]
-fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     use cap_std::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -311,7 +374,7 @@ fn file_identity(file: &File) -> io::Result<(u64, u64)> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_identity(_file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn file_identity(_file: &File) -> io::Result<(u64, u64)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "file identity unavailable",

@@ -13,10 +13,10 @@ use std::{
 mod directory;
 mod json;
 pub use directory::{DirectoryIssue, DirectoryIssueKind};
-pub(crate) use directory::{apple_double, verify_tree};
+pub(crate) use directory::{TreeVerification, apple_double, verify_tree};
 #[cfg(test)]
 pub(crate) use json::MAX_JSON;
-pub(crate) use json::{read_json, sync_dir, write_json};
+pub(crate) use json::{JsonFile, read_json, sync_dir, write_json};
 
 type Result<T> = std::result::Result<T, InventoryError>;
 
@@ -38,6 +38,20 @@ fn invalid(message: impl Into<String>) -> InventoryError {
     InventoryError::Invalid {
         message: message.into(),
     }
+}
+
+pub(crate) fn check_cancelled(progress: &impl ExtractProgress) -> Result<()> {
+    if progress.is_cancelled() {
+        return Err(InventoryError::Cancelled);
+    }
+    Ok(())
+}
+
+/// A stable digest of the serialized records without allocating another copy.
+pub(crate) fn fingerprint(value: &impl serde::Serialize) -> serde_json::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, value)?;
+    Ok(hash.finalize().into())
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
