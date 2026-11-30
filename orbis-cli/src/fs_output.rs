@@ -275,17 +275,16 @@ impl PinnedDirectory {
         let file = dir.try_clone()?.into_std_file();
         #[cfg(windows)]
         let file = {
-            use std::os::windows::io::AsHandle;
-            use winx::file::{AccessMode, Flags, ShareMode, reopen_file};
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
             // cap-std denies delete sharing during traversal. Keep a separate
-            // metadata handle so an idle selection still allows folder renames.
-            reopen_file(
-                dir.as_handle(),
-                AccessMode::FILE_READ_ATTRIBUTES,
-                ShareMode::all(),
-                Flags::FILE_FLAG_BACKUP_SEMANTICS,
-            )?
+            // handle with std's default delete sharing so idle selections can move.
+            let path = winx::file::get_file_path(&dir.try_clone()?.into_std_file())?;
+            std::fs::File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?
         };
         Ok(Self(File::from_std(file)))
     }

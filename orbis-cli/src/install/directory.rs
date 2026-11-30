@@ -227,6 +227,7 @@ pub fn inspect_export_with_progress(
         return Ok(None);
     }
     let directory = PinnedDirectory::new(&dir)?;
+    check_export_identity(&dir, &directory)?;
     let summary = with_current_manifest(
         &dir,
         progress,
@@ -270,12 +271,15 @@ fn reopen_export(path: &Path, selected: &PinnedDirectory) -> Result<Dir> {
 }
 
 fn check_export_identity(dir: &Dir, selected: &PinnedDirectory) -> Result<()> {
-    if !selected.matches(dir)? {
-        return Err(invalid(
+    match selected.matches(dir) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(invalid(
             "The export folder changed. Use Refresh on the Exported game screen to select the current copy.",
-        ));
+        )),
+        Err(error) => Err(invalid(format!(
+            "Cannot confirm the selected export folder ({error}). Use Refresh on the Exported game screen to select the current copy."
+        ))),
     }
-    Ok(())
 }
 
 // A parse error is an observation about a particular file, just like a valid
