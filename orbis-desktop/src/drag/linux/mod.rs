@@ -174,29 +174,13 @@ impl Staged {
             .recursive(true)
             .mode(0o700)
             .create(cache)?;
-        // URI-list has no acknowledgement that the file manager has finished copying.
-        // Reap old handoffs on subsequent drags; never remove another active extraction.
-        let lifetime = Duration::from_secs(7 * 24 * 60 * 60);
-        for entry in fs::read_dir(cache)?.flatten() {
-            if entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(b"transfer-")
-                && entry.file_type().is_ok_and(|t| t.is_dir())
-                && let Ok(marker) = fs::metadata(entry.path().join("handed-off"))
-                && marker
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > lifetime)
-            {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+        reap_old_transfers(cache)?;
         let directory = tempfile::Builder::new()
             .prefix("transfer-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(cache)?;
+        let lease = fs::File::create_new(directory.path().join("lease"))?;
+        lease.lock()?;
         let data = directory.path().join("data");
         fs::create_dir(&data)?;
         item.extract(&data, progress)?;
@@ -209,7 +193,7 @@ impl Staged {
             .remove(b'~');
         let escaped =
             percent_encoding::percent_encode(path.as_os_str().as_encoded_bytes(), PATH_ENCODING);
-        fs::File::create(directory.path().join("handed-off"))?;
+        lease.set_modified(std::time::SystemTime::now())?;
         Ok(Self {
             uri: CString::new(format!("file://{escaped}\r\n"))?,
             directory,
@@ -217,11 +201,59 @@ impl Staged {
     }
 }
 
+// A file manager can use the URI after Orbis exits. A later session can reclaim
+// both completed handoffs and interrupted writes once no extractor holds the lease.
+fn reap_old_transfers(cache: &Path) -> std::io::Result<()> {
+    let lifetime = Duration::from_secs(7 * 24 * 60 * 60);
+    for entry in fs::read_dir(cache)?.flatten() {
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"transfer-")
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let Ok(lease) = fs::File::open(entry.path().join("lease")) else {
+            continue;
+        };
+        if lease.try_lock().is_ok()
+            && lease
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age > lifetime)
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{common, operations};
     use orbis_cli::{ExtractionScope, SilentProgress};
+
+    #[test]
+    fn reaps_abandoned_transfers_and_preserves_an_active_writer() {
+        let cache = tempfile::tempdir().unwrap();
+        let active = cache.path().join("transfer-active");
+        let abandoned = cache.path().join("transfer-abandoned");
+        for path in [&active, &abandoned] {
+            fs::create_dir(path).unwrap();
+            fs::File::create(path.join("lease"))
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        let writer = fs::File::open(active.join("lease")).unwrap();
+        writer.lock().unwrap();
+        reap_old_transfers(cache.path()).unwrap();
+        assert!(active.is_dir());
+        assert!(!abandoned.exists());
+    }
 
     #[test]
     fn uri_points_to_the_finished_subtree_and_quotes_path_bytes() {
