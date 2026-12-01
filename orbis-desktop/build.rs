@@ -8,17 +8,11 @@ fn main() {
             .compile("orbis_finder_drag");
         println!("cargo:rustc-link-lib=framework=AppKit");
     } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        println!("cargo:rerun-if-changed=src/drag/linux/source.h");
-        let mut build = cc::Build::new();
-        for file in ["source.c", "wayland.c", "x11.c"] {
-            let path = format!("src/drag/linux/{file}");
-            println!("cargo:rerun-if-changed={path}");
-            build.file(path);
-        }
-        build
-            .flag_if_supported("-Wno-unused-parameter")
-            .compile("orbis_linux_drag");
-        for lib in ["wayland-client", "xcb", "X11"] {
+        println!("cargo:rerun-if-changed=src/drag/linux/x11.c");
+        cc::Build::new()
+            .file("src/drag/linux/x11.c")
+            .compile("orbis_x11_drag");
+        for lib in ["xcb", "X11"] {
             println!("cargo:rustc-link-lib={lib}");
         }
     }

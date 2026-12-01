@@ -26,6 +26,9 @@ tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 percent-encoding = "2"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 virtual-file-transfer = "0.1.0"

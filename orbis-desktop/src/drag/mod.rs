@@ -1,4 +1,7 @@
 //! A native drag offers one browser row, with the same layer and recursion rules as extraction.
+#[cfg(test)]
+mod fixtures;
+
 use crate::operations::{self, PackageContents, PackageSource, Result};
 use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope};
 use std::path::Path;
