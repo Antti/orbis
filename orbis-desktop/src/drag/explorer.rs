@@ -94,10 +94,7 @@ struct Descriptor {
     bytes: Option<u64>,
 }
 
-pub fn begin(frame: &eframe::Frame, mut item: Item, start: impl FnOnce(Operation)) -> Result<()> {
-    let RawWindowHandle::Win32(window) = frame.window_handle()?.as_raw() else {
-        return Err("File Explorer dragging requires a Windows window.".into());
-    };
+fn prepare_offer(mut item: Item) -> Result<(Box<Offer>, Transfer)> {
     let stage = Arc::new(tempfile::Builder::new().prefix("orbis-drag-").tempdir()?);
     let parent = std::path::Path::new(&item.path)
         .parent()
@@ -124,7 +121,6 @@ pub fn begin(frame: &eframe::Frame, mut item: Item, start: impl FnOnce(Operation
                 .collect(),
         });
     }
-    let count = i32::try_from(descriptors.len())?;
     let (request, requests) = mpsc::channel();
     let offer = Box::new(Offer {
         request,
@@ -132,11 +128,23 @@ pub fn begin(frame: &eframe::Frame, mut item: Item, start: impl FnOnce(Operation
         _stage: stage.clone(),
         entries: descriptors,
     });
-    start(Operation::DragOut(Transfer {
-        item,
-        stage,
-        requests,
-    }));
+    Ok((
+        offer,
+        Transfer {
+            item,
+            stage,
+            requests,
+        },
+    ))
+}
+
+pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -> Result<()> {
+    let RawWindowHandle::Win32(window) = frame.window_handle()?.as_raw() else {
+        return Err("File Explorer dragging requires a Windows window.".into());
+    };
+    let (offer, transfer) = prepare_offer(item)?;
+    let count = i32::try_from(offer.entries.len())?;
+    start(Operation::DragOut(transfer));
     // The OLE modal loop runs on the window thread. Its data object takes ownership
     // of the offer even on failure and can serve asynchronous drops after this call.
     let hr = unsafe { orbis_explorer_drag(window.hwnd.get(), Box::into_raw(offer).cast(), count) };
@@ -188,6 +196,99 @@ mod tests {
     use orbis_cli::SilentProgress;
     use std::fs;
 
+    // Exercise the public Shell formats, including the lifetime of data returned
+    // to a receiver that drops its IDataObject and retains the storage medium.
+    fn receive_folder(item: Item, contains_game_file: bool) {
+        use windows::{
+            Win32::{
+                System::{
+                    Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL, TYMED_ISTREAM},
+                    DataExchange::RegisterClipboardFormatW,
+                    Memory::{GlobalLock, GlobalUnlock},
+                    Ole::{OleInitialize, OleUninitialize, ReleaseStgMedium},
+                },
+                UI::Shell::{CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FILEGROUPDESCRIPTORW},
+            },
+            core::Interface,
+        };
+        unsafe extern "C" {
+            fn orbis_create_explorer_offer(offer: *mut c_void, count: i32) -> *mut c_void;
+        }
+        let (offer, transfer) = prepare_offer(item).unwrap();
+        let count = offer.entries.len() as i32;
+        let index = offer
+            .entries
+            .iter()
+            .position(|d| {
+                d.name
+                    == "sce_sys\\param.sfo"
+                        .encode_utf16()
+                        .chain([0])
+                        .collect::<Vec<_>>()
+            })
+            .unwrap() as i32;
+        let path = transfer.stage.path().to_owned();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || transfer.run(&SilentProgress).unwrap());
+            unsafe {
+                OleInitialize(None).unwrap();
+                let object = orbis_create_explorer_offer(Box::into_raw(offer).cast(), count);
+                assert!(!object.is_null());
+                let object = IDataObject::from_raw(object);
+                let descriptor = FORMATETC {
+                    cfFormat: RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) as u16,
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    ..Default::default()
+                };
+                let mut group = object.GetData(&descriptor).unwrap();
+                let memory = group.u.hGlobal;
+                let header = GlobalLock(memory).cast::<FILEGROUPDESCRIPTORW>();
+                assert!(!header.is_null());
+                let items = (*header).cItems;
+                assert_eq!(items, count as u32);
+                let folder = (*header).fgd[0];
+                assert_eq!(folder.dwFileAttributes & 0x10, 0x10);
+                let name = folder.cFileName;
+                assert_eq!(String::from_utf16(&name[..7]).unwrap(), "sce_sys");
+                let _ = GlobalUnlock(memory);
+                ReleaseStgMedium(&mut group);
+                assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+
+                let contents = FORMATETC {
+                    cfFormat: RegisterClipboardFormatW(CFSTR_FILECONTENTS) as u16,
+                    lindex: index,
+                    tymed: TYMED_ISTREAM.0 as u32,
+                    ..descriptor
+                };
+                let mut medium = object.GetData(&contents).unwrap();
+                drop(object);
+                worker.join().unwrap();
+                let game_file = path.join("sce_sys/payload.txt");
+                assert_eq!(game_file.exists(), contains_game_file);
+                if contains_game_file {
+                    assert_eq!(fs::read(game_file).unwrap(), b"game");
+                }
+                let mut bytes = [0_u8; 3];
+                let mut read = 0;
+                medium
+                    .u
+                    .pstm
+                    .as_ref()
+                    .unwrap()
+                    .Read(bytes.as_mut_ptr().cast(), 3, Some(&mut read))
+                    .ok()
+                    .unwrap();
+                assert_eq!(read, 3);
+                assert_eq!(&bytes, b"NEW");
+                ReleaseStgMedium(&mut medium);
+                assert!(!path.exists());
+                OleUninitialize();
+            }
+        });
+    }
+
     #[test]
     fn folder_descriptors_and_streams_use_the_same_source_and_names() {
         let temp = tempfile::tempdir().unwrap();
@@ -222,23 +323,7 @@ mod tests {
                     .any(|r| r.name == "sce_sys\\payload.txt"),
                 game
             );
-            let stage = Arc::new(tempfile::tempdir().unwrap());
-            let (request, requests) = mpsc::channel();
-            let (reply, result) = mpsc::channel();
-            request.send(reply).unwrap();
-            Transfer {
-                item,
-                stage: stage.clone(),
-                requests,
-            }
-            .run(&SilentProgress)
-            .unwrap();
-            assert!(result.recv().unwrap());
-            assert_eq!(
-                fs::read(stage.path().join("sce_sys/param.sfo")).unwrap(),
-                b"NEW"
-            );
-            assert_eq!(stage.path().join("sce_sys/payload.txt").exists(), game);
+            receive_folder(item, game);
         }
     }
 }
