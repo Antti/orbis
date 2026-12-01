@@ -2531,6 +2531,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "cbc",
+ "cc",
  "eframe",
  "image",
  "open",
@@ -2539,6 +2540,7 @@ dependencies = [
  "orbis-pfs",
  "orbis-pkg",
  "rand",
+ "raw-window-handle",
  "rfd",
  "rsa",
  "serde",

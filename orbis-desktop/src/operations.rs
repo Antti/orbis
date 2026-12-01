@@ -22,7 +22,7 @@ pub use contents::{PackageContents, UnavailableLayer};
 pub use passcode::Passcode;
 pub use verification::VerificationReport;
 
-type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Debug)]
 pub struct PackageInfo {
@@ -75,7 +75,7 @@ impl PackageSource {
         self.file.path()
     }
 
-    fn open(&self) -> Result<orbis_cli::MappedPackage> {
+    pub(crate) fn open(&self) -> Result<orbis_cli::MappedPackage> {
         // The selected input must stay unchanged during the operation. Orbis never writes to it.
         let mut pkg = unsafe { self.file.inspect()? };
         if let Some(passcode) = &self.passcode {
@@ -133,6 +133,8 @@ pub enum Operation {
     OpenPackage(PathBuf),
     Inspect(PackageSource),
     Browse(PackageSource),
+    #[cfg(target_os = "macos")]
+    DragOut(crate::drag::Transfer),
     Verify {
         source: PackageSource,
         metadata_only: bool,
@@ -182,6 +184,8 @@ impl Operation {
         match self {
             Self::OpenPackage(_) | Self::Inspect(_) => "Reading package",
             Self::Browse(_) => "Reading package contents",
+            #[cfg(target_os = "macos")]
+            Self::DragOut(_) => "Drag to a destination",
             Self::Verify { .. } => "Verifying package",
             Self::PreviewExport { .. } => "Checking export",
             Self::Export(_) => "Exporting merged game",
@@ -205,6 +209,8 @@ impl Operation {
             Self::PreviewExport { .. } | Self::Export(_) => {
                 "Choose an original base with a managed separate update, or the base alone. Close the emulator. Resume checks existing files and preserves conflicts. Do not use an export until verification succeeds."
             }
+            #[cfg(target_os = "macos")]
+            Self::DragOut(_) => "Check the package and the drop destination, then drag again.",
             Self::Browse(_) => "Reopen the package and try browsing its contents again.",
             Self::OpenPackage(_) | Self::Inspect(_) => {
                 "Choose a PlayStation 4 PKG file. Other .pkg formats are not supported."
@@ -261,6 +267,8 @@ impl OutputFolder {
 pub enum Outcome {
     Inspected(Box<PackageInfo>),
     Contents(PackageContents),
+    #[cfg(target_os = "macos")]
+    DragDismissed,
     UpdateTarget(std::result::Result<install::GameTarget, install::InstallError>),
     Verified(Box<VerificationReport>),
     ExportPreview(Box<install::ExportPreview>),
@@ -370,6 +378,8 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             Ok(Outcome::Inspected(Box::new(inspect(&source)?)))
         }
         Operation::Inspect(source) => Ok(Outcome::Inspected(Box::new(inspect(&source)?))),
+        #[cfg(target_os = "macos")]
+        Operation::DragOut(transfer) => transfer.run(progress),
         Operation::Browse(source) => {
             Ok(Outcome::Contents(PackageContents::read(source, progress)?))
         }
@@ -582,13 +592,7 @@ fn extract(
     paths: &[String],
     progress: &impl ExtractProgress,
 ) -> Result<Outcome> {
-    if scope != ExtractionScope::Metadata {
-        orbis_cli::prepare_filesystem(&mut pkg)?;
-    }
-    // Never overwrite a different file, including when resuming.
-    let report = PkgExtractor::new(&pkg, progress, false)
-        .with_resume(resume)
-        .extract_paths(&output, scope, paths)?;
+    let report = extract_paths(&mut pkg, &output, resume, scope, paths, progress)?;
     let incomplete = !report.skipped.is_empty();
     let is_base = paths.is_empty()
         && !incomplete
@@ -623,6 +627,22 @@ fn extract(
         },
         incomplete,
     })
+}
+
+pub(crate) fn extract_paths(
+    pkg: &mut orbis_cli::MappedPackage,
+    output: &Path,
+    resume: bool,
+    scope: ExtractionScope,
+    paths: &[String],
+    progress: &impl ExtractProgress,
+) -> Result<orbis_cli::ExtractionReport> {
+    if scope != ExtractionScope::Metadata {
+        orbis_cli::prepare_filesystem(pkg)?;
+    }
+    Ok(PkgExtractor::new(pkg, progress, false)
+        .with_resume(resume)
+        .extract_paths(output, scope, paths)?)
 }
 
 fn passcode_supplies_key(error: &EntryDataError) -> bool {
