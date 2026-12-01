@@ -87,6 +87,8 @@ pub struct OrbisApp {
     package: Option<PackageInfo>,
     artwork: Option<egui::TextureHandle>,
     contents: Option<contents::ContentsBrowser>,
+    #[cfg(target_os = "linux")]
+    linux_drag: Option<crate::drag::LinuxDrag>,
     action: Action,
     parent: Option<PathBuf>,
     folder_name: String,
@@ -282,7 +284,7 @@ impl OrbisApp {
                     self.update_target = UpdateTargetState::Unchecked;
                 }
             }
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
             Ok(Outcome::DragDismissed) => {}
             Ok(Outcome::Contents(listing)) => {
                 self.contents = Some(contents::ContentsBrowser::new(listing));
@@ -470,7 +472,20 @@ impl OrbisApp {
 }
 
 impl eframe::App for OrbisApp {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        {
+            let source = self
+                .linux_drag
+                .get_or_insert_with(|| crate::drag::LinuxDrag::attach(_frame));
+            if source.poll(|| {
+                if let Some(job) = &self.job {
+                    job.cancel();
+                }
+            }) {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
         self.poll();
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));

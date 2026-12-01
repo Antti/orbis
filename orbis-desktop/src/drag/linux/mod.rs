@@ -1,0 +1,263 @@
+//! Linux file managers request a text/uri-list. Publish a private, complete
+//! subtree and keep its URI valid after the file manager finishes the gesture.
+use super::Item;
+use crate::operations::{Operation, Outcome, Result};
+use orbis_cli::{ExtractError, ExtractProgress};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use std::{
+    ffi::{CString, c_char, c_int, c_void},
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    ptr::NonNull,
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    time::Duration,
+};
+
+pub struct LinuxDrag {
+    native: Option<NonNull<c_void>>,
+    offer: Option<Offer>,
+}
+
+struct Offer {
+    request: Option<Sender<()>>,
+    output: Receiver<Staged>,
+    supplied: bool,
+}
+
+unsafe extern "C" {
+    fn orbis_attach_wayland(display: *mut c_void, surface: *mut c_void) -> *mut c_void;
+    fn orbis_attach_x11(display: *mut c_void, window: usize) -> *mut c_void;
+    fn orbis_linux_begin(source: *mut c_void) -> bool;
+    fn orbis_linux_poll(source: *mut c_void) -> c_int;
+    fn orbis_linux_supply(source: *mut c_void, uri: *const c_char);
+    fn orbis_linux_cancel(source: *mut c_void);
+    fn orbis_linux_destroy(source: *mut c_void);
+}
+
+impl LinuxDrag {
+    pub fn attach(frame: &eframe::Frame) -> Self {
+        let native = match (
+            frame.display_handle().map(|h| h.as_raw()),
+            frame.window_handle().map(|h| h.as_raw()),
+        ) {
+            (Ok(RawDisplayHandle::Wayland(d)), Ok(RawWindowHandle::Wayland(w))) => unsafe {
+                orbis_attach_wayland(d.display.as_ptr(), w.surface.as_ptr())
+            },
+            (Ok(RawDisplayHandle::Xlib(d)), Ok(RawWindowHandle::Xlib(w)))
+                if d.display.is_some() =>
+            unsafe { orbis_attach_x11(d.display.unwrap().as_ptr(), w.window as usize) },
+            _ => std::ptr::null_mut(),
+        };
+        Self {
+            native: NonNull::new(native),
+            offer: None,
+        }
+    }
+
+    pub fn begin(&mut self, item: Item) -> Result<Operation> {
+        let native = self
+            .native
+            .ok_or("No file drag source is available for this window.")?;
+        if !unsafe { orbis_linux_begin(native.as_ptr()) } {
+            return Err(
+                "Could not start a file drag. Hold the primary button and drag again.".into(),
+            );
+        }
+        let (request, demand) = mpsc::channel();
+        let (ready, output) = mpsc::channel();
+        self.offer = Some(Offer {
+            request: Some(request),
+            output,
+            supplied: false,
+        });
+        Ok(Operation::DragOut(Transfer {
+            item,
+            demand,
+            ready,
+        }))
+    }
+
+    pub fn poll(&mut self, cancel_pending: impl FnOnce()) -> bool {
+        let Some(native) = self.native else {
+            return false;
+        };
+        let source = native.as_ptr();
+        // Dispatch the native queue even while idle to capture Wayland button serials.
+        let status = unsafe { orbis_linux_poll(source) };
+        let Some(offer) = &mut self.offer else {
+            return false;
+        };
+        if status == 0 {
+            if offer.request.is_none()
+                && !offer.supplied
+                && matches!(offer.output.try_recv(), Err(TryRecvError::Empty))
+            {
+                cancel_pending();
+            }
+            self.offer = None;
+            return false;
+        }
+        if status == 2
+            && let Some(request) = offer.request.take()
+        {
+            let _ = request.send(());
+        }
+        if !offer.supplied {
+            match offer.output.try_recv() {
+                Ok(staged) => {
+                    unsafe { orbis_linux_supply(source, staged.uri.as_ptr()) };
+                    // A successful URI handoff can outlive the source process.
+                    staged.directory.keep();
+                    offer.supplied = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    unsafe { orbis_linux_cancel(source) };
+                    self.offer = None;
+                    return false;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        true
+    }
+}
+
+impl Drop for LinuxDrag {
+    fn drop(&mut self) {
+        if let Some(native) = self.native {
+            unsafe { orbis_linux_destroy(native.as_ptr()) };
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Transfer {
+    item: Item,
+    demand: Receiver<()>,
+    ready: Sender<Staged>,
+}
+
+#[derive(Debug)]
+struct Staged {
+    uri: CString,
+    directory: tempfile::TempDir,
+}
+
+impl Transfer {
+    pub fn run(self, progress: &impl ExtractProgress) -> Result<Outcome> {
+        loop {
+            if progress.is_cancelled() {
+                return Err(ExtractError::Cancelled.into());
+            }
+            match self.demand.recv_timeout(Duration::from_millis(100)) {
+                Ok(()) => break,
+                Err(RecvTimeoutError::Disconnected) => return Ok(Outcome::DragDismissed),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+            .ok_or("Cannot locate the desktop cache directory.")?
+            .join("orbis/drag");
+        let staged = Staged::extract(&self.item, &cache, progress)?;
+        let _ = self.ready.send(staged);
+        Ok(Outcome::DragDismissed)
+    }
+}
+
+impl Staged {
+    fn extract(item: &Item, cache: &Path, progress: &impl ExtractProgress) -> Result<Self> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(cache)?;
+        // URI-list has no acknowledgement that the file manager has finished copying.
+        // Reap old handoffs on subsequent drags; never remove another active extraction.
+        let lifetime = Duration::from_secs(7 * 24 * 60 * 60);
+        for entry in fs::read_dir(cache)?.flatten() {
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"transfer-")
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && let Ok(marker) = fs::metadata(entry.path().join("handed-off"))
+                && marker
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > lifetime)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("transfer-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(cache)?;
+        let data = directory.path().join("data");
+        fs::create_dir(&data)?;
+        item.extract(&data, progress)?;
+        let path = data.join(&item.path);
+        let encoding = percent_encoding::NON_ALPHANUMERIC
+            .remove(b'/')
+            .remove(b'-')
+            .remove(b'.')
+            .remove(b'_')
+            .remove(b'~');
+        let escaped =
+            percent_encoding::percent_encode(path.as_os_str().as_encoded_bytes(), &encoding);
+        fs::File::create(directory.path().join("handed-off"))?;
+        Ok(Self {
+            uri: CString::new(format!("file://{escaped}\r\n"))?,
+            directory,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{common, operations};
+    use orbis_cli::{ExtractionScope, SilentProgress};
+
+    #[test]
+    fn uri_points_to_the_finished_subtree_and_quotes_path_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("test.pkg");
+        fs::write(&pkg, common::pkg_with_sce_sys_file("payload.txt", b"game")).unwrap();
+        let Outcome::Inspected(info) =
+            operations::run(Operation::OpenPackage(pkg), &SilentProgress).unwrap()
+        else {
+            panic!()
+        };
+        let item = Item {
+            package: info.source(None),
+            path: "sce_sys".into(),
+            scope: ExtractionScope::All,
+        };
+        let cache = temp.path().join("space # %");
+        let staged = Staged::extract(&item, &cache, &SilentProgress).unwrap();
+        let uri = staged
+            .uri
+            .to_str()
+            .unwrap()
+            .strip_suffix("\r\n")
+            .unwrap()
+            .strip_prefix("file://")
+            .unwrap();
+        assert!(uri.contains("space%20%23%20%25"));
+        let path = PathBuf::from(
+            percent_encoding::percent_decode_str(uri)
+                .decode_utf8()
+                .unwrap()
+                .into_owned(),
+        );
+        assert_eq!(fs::read(path.join("payload.txt")).unwrap(), b"game");
+        assert_eq!(fs::read(path.join("param.sfo")).unwrap(), b"NEW");
+        drop(staged);
+        assert!(!path.exists());
+    }
+}

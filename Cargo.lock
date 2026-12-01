@@ -2539,6 +2539,7 @@ dependencies = [
  "orbis-integrity",
  "orbis-pfs",
  "orbis-pkg",
+ "percent-encoding",
  "rand",
  "raw-window-handle",
  "rfd",

@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 pub(super) enum BrowserAction {
     Stay,
     Back,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     Drag(crate::drag::Item),
 }
 
@@ -167,7 +167,7 @@ impl ContentsBrowser {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         let height = ui.spacing().interact_size.y;
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         let mut dragged = None;
         scroll.show_rows(ui, height, self.matches.len(), |ui, range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -209,7 +209,7 @@ impl ContentsBrowser {
                                         } else {
                                             "Included with the selected folder"
                                         });
-                                    #[cfg(any(target_os = "macos", windows))]
+                                    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
                                     if response.enabled() {
                                         let drag = response.interact(egui::Sense::drag())
                                             .on_hover_text(format!("{}\n{}", item.path, crate::drag::HINT))
@@ -218,7 +218,7 @@ impl ContentsBrowser {
                                             dragged = Some(index);
                                         }
                                     }
-                                    #[cfg(not(any(target_os = "macos", windows)))]
+                                    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
                                     let response = response.on_hover_text(&item.path);
                                     response.changed()
                                 },
@@ -240,7 +240,7 @@ impl ContentsBrowser {
                 }
             }
         });
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         if let Some(index) = dragged {
             return BrowserAction::Drag(crate::drag::Item::from_row(
                 &self.contents,
@@ -283,7 +283,7 @@ mod tests {
         app
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     #[test]
     fn dragging_a_row_exports_that_path_without_toggling_the_checkbox() {
         let temp = tempfile::tempdir().unwrap();
