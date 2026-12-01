@@ -91,8 +91,8 @@ def package(version: str, target: str, binary: Path, output: Path) -> Path:
             "Keep the package unchanged while Orbis is working.\n\n"
             "Windows and Linux accept a PKG path as the first argument (Open With).\n"
             "No default file associations are changed. On macOS, use Open PKG or drop a file.\n"
-            "Linux needs a graphical session, OpenGL, libxkbcommon, and an XDG desktop\n"
-            "portal backend for file dialogs. See orbis-desktop/README.md for details.\n",
+            "Linux needs a graphical session, OpenGL, libxkbcommon, libwayland-client, libX11,\n"
+            "libxcb, and an XDG desktop portal backend for file dialogs. See orbis-desktop/README.md for details.\n",
             encoding="utf-8",
         )
         for license_file in ("LICENSE-MIT", "LICENSE-APACHE"):

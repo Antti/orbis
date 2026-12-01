@@ -56,7 +56,7 @@ cancellation, update preview/install, and a changed update after preview.
 Packaging tests verify launchable executables, macOS bundle metadata and file
 permissions, and signing failures. See [desktop checks](orbis-desktop/README.md#development-checks)
 for the native UI smoke tests that also need a graphical session. Linux workspace
-builds now need `libxkbcommon-dev` and `libwayland-dev`; library/CLI-only builds do not.
+builds now need `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, and `libxcb1-dev`; library/CLI-only builds do not.
 
 The desktop app was smoke-tested on macOS arm64 with native file/folder pickers,
 PS4Load inspection and extraction (20 files, one explicit missing-key omission),

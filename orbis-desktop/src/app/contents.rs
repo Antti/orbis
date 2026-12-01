@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 pub(super) enum BrowserAction {
     Stay,
     Back,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     Drag(crate::drag::Item),
 }
 
@@ -161,7 +161,7 @@ impl ContentsBrowser {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         let height = ui.spacing().interact_size.y;
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         let mut dragged = None;
         scroll.show_rows(ui, height, self.matches.len(), |ui, range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -203,7 +203,7 @@ impl ContentsBrowser {
                                         } else {
                                             "Included with the selected folder"
                                         });
-                                    #[cfg(any(target_os = "macos", windows))]
+                                    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
                                     if ui.is_enabled() && !needs_layer {
                                         let drag = if inherited {
                                             // A checked parent disables this checkbox, but its child can still be dragged.
@@ -217,7 +217,7 @@ impl ContentsBrowser {
                                             dragged = crate::drag::Item::from_row(&self.contents, index, self.scope);
                                         }
                                     }
-                                    #[cfg(not(any(target_os = "macos", windows)))]
+                                    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
                                     let response = response.on_hover_text(&item.path);
                                     response.changed()
                                 },
@@ -239,7 +239,7 @@ impl ContentsBrowser {
                 }
             }
         });
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         if let Some(item) = dragged {
             return BrowserAction::Drag(item);
         }
@@ -278,7 +278,7 @@ mod tests {
         app
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     #[test]
     fn dragging_a_row_exports_that_path_without_toggling_the_checkbox() {
         let temp = tempfile::tempdir().unwrap();
@@ -292,7 +292,7 @@ mod tests {
         assert!(browser.selected.is_empty());
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     #[test]
     fn dragging_a_child_preserves_the_checked_parent() {
         let temp = tempfile::tempdir().unwrap();
@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(browser.selected, BTreeSet::from(["sce_sys".to_owned()]));
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     fn drag_row(browser: &mut ContentsBrowser, name: &str) -> crate::drag::Item {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();

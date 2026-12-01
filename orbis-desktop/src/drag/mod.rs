@@ -12,6 +12,13 @@ use std::{path::Path, sync::Arc};
 mod finder;
 #[cfg(target_os = "macos")]
 pub use finder::{Transfer, begin};
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{LinuxDrag, Transfer};
+#[cfg(target_os = "linux")]
+pub const HINT: &str = "Drag to your file manager to extract";
+
 #[cfg(windows)]
 mod explorer;
 #[cfg(windows)]
