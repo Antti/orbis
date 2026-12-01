@@ -24,6 +24,12 @@ zeroize = "1.8"
 raw-window-handle = "0.6"
 tempfile = "3"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSPasteboard", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSObject", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 percent-encoding = "2"
 wayland-backend = { version = "0.3", features = ["client_system"] }

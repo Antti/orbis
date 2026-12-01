@@ -1,10 +1,11 @@
+mod appkit;
+
 use super::Item;
 use crate::operations::{Failure, Operation, Outcome, OutputFolder, Result};
+use objc2_foundation::{NSFileManager, NSURL};
 use orbis_cli::{ExtractError, ExtractProgress};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     time::Duration,
@@ -19,17 +20,12 @@ impl Item {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
         self.extract(stage.path(), progress)?;
-        let source = CString::new(stage.path().join(&self.path).as_os_str().as_bytes())?;
-        let target = CString::new(destination.as_os_str().as_bytes())?;
-        // Both strings live through the call. Foundation returns an owned diagnostic on failure.
-        let error = unsafe { orbis_move_item(source.as_ptr(), target.as_ptr()) };
-        if !error.is_null() {
-            let message = unsafe { CStr::from_ptr(error) }
-                .to_string_lossy()
-                .into_owned();
-            unsafe { orbis_free_message(error) };
-            return Err(message.into());
-        }
+        let source =
+            NSURL::from_file_path(stage.path().join(&self.path)).ok_or("Invalid staging path")?;
+        let target = NSURL::from_file_path(destination).ok_or("Invalid drop destination")?;
+        NSFileManager::defaultManager()
+            .moveItemAtURL_toURL_error(&source, &target)
+            .map_err(|error| error.localizedDescription().to_string())?;
         Ok(Outcome::Finished {
             title: "Selection extracted".into(),
             message: destination.display().to_string(),
@@ -75,75 +71,11 @@ impl Transfer {
 }
 
 pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -> Result<()> {
-    let RawWindowHandle::AppKit(handle) = frame.window_handle()?.as_raw() else {
-        return Err("Finder dragging requires an AppKit window".into());
-    };
-    let name = CString::new(item.path.rsplit('/').next().unwrap_or_default())?;
-    let (sender, requests) = mpsc::channel::<DropRequest>();
-    // The native delegate owns the sender even if the session cannot start.
-    let started = unsafe {
-        orbis_begin_file_drag(
-            handle.ns_view.as_ptr(),
-            name.as_ptr(),
-            item.directory,
-            Box::into_raw(Box::new(sender)).cast(),
-        )
-    };
-    if !started {
-        return Err("Drag the item with the primary mouse button held down.".into());
-    }
+    let (sender, requests) = mpsc::channel();
+    let name = item.path.rsplit('/').next().unwrap_or_default();
+    appkit::begin(frame, name, item.directory, sender)?;
     start(Operation::DragOut(Transfer { item, requests }));
     Ok(())
-}
-
-unsafe extern "C" {
-    fn orbis_begin_file_drag(
-        view: *mut c_void,
-        name: *const c_char,
-        directory: bool,
-        sender: *mut c_void,
-    ) -> bool;
-    fn orbis_move_item(source: *const c_char, destination: *const c_char) -> *mut c_char;
-    fn orbis_free_message(message: *mut c_char);
-}
-
-// Only the native promise delegate calls these functions. Its strong reference is live for the
-// entire callback, and dealloc drops its boxed sender exactly once.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn orbis_drag_write(
-    sender: *const Sender<DropRequest>,
-    path: *const c_char,
-) -> *mut c_char {
-    let destination = Path::new(std::ffi::OsStr::from_bytes(
-        unsafe { CStr::from_ptr(path) }.to_bytes(),
-    ))
-    .to_owned();
-    let (reply, result) = mpsc::channel();
-    let message = if unsafe { &*sender }.send(Some((destination, reply))).is_ok() {
-        match result.recv() {
-            Ok(Ok(())) => return std::ptr::null_mut(),
-            Ok(Err(message)) => message,
-            Err(_) => "Extraction stopped before completing the drop.".into(),
-        }
-    } else {
-        "The drag was cancelled.".into()
-    };
-    CString::new(message.replace('\0', " ")).unwrap().into_raw()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn orbis_drag_free_error(message: *mut c_char) {
-    drop(unsafe { CString::from_raw(message) });
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn orbis_drag_cancel(sender: *const Sender<DropRequest>) {
-    let _ = unsafe { &*sender }.send(None);
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn orbis_drag_release(sender: *mut Sender<DropRequest>) {
-    drop(unsafe { Box::from_raw(sender) });
 }
 
 #[cfg(test)]
@@ -162,6 +94,24 @@ mod tests {
             panic!("expected package information");
         };
         info.source(None)
+    }
+
+    // Drive the registered AppKit method while the normal extraction worker runs.
+    fn deliver(
+        item: Item,
+        destination: &Path,
+        progress: &impl ExtractProgress,
+    ) -> std::result::Result<(), String> {
+        let name = item.path.rsplit('/').next().unwrap().to_owned();
+        let directory = item.directory;
+        let (sender, requests) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let worker = threads.spawn(|| Transfer { item, requests }.run(progress));
+            let completion = appkit::write_test_promise(&name, directory, sender, destination);
+            let outcome = worker.join().unwrap();
+            assert_eq!(outcome.is_ok(), completion.is_ok());
+            completion
+        })
     }
 
     #[test]
@@ -184,11 +134,7 @@ mod tests {
                 package: package.clone(),
             };
             let target = temp.path().join(name);
-            let (sender, requests) = mpsc::channel();
-            let (reply, result) = mpsc::channel();
-            sender.send(Some((target.clone(), reply))).unwrap();
-            Transfer { item, requests }.run(&SilentProgress).unwrap();
-            result.recv().unwrap().unwrap();
+            deliver(item, &target, &SilentProgress).unwrap();
             if directory {
                 assert_eq!(fs::read(target.join("payload.txt")).unwrap(), b"game");
                 assert_eq!(fs::read(target.join("param.sfo")).unwrap(), b"NEW");
@@ -232,17 +178,7 @@ mod tests {
                 directory: true,
                 scope: ExtractionScope::Filesystem,
             };
-            let (sender, requests) = mpsc::channel();
-            // Drive the same synchronous callback that AppKit invokes for a promise.
-            let path = CString::new(destination.as_os_str().as_bytes()).unwrap();
-            std::thread::scope(|threads| {
-                let receiver = threads.spawn(move || {
-                    let error = unsafe { orbis_drag_write(&sender, path.as_ptr()) };
-                    assert!(error.is_null());
-                });
-                Transfer { item, requests }.run(&progress).unwrap();
-                receiver.join().unwrap();
-            });
+            deliver(item, &destination, &progress).unwrap();
             assert!(progress.1.load(std::sync::atomic::Ordering::Relaxed));
             let empty = if selection == "sce_sys" {
                 assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
@@ -258,22 +194,32 @@ mod tests {
     #[test]
     fn failed_or_dismissed_promises_preserve_the_destination() {
         let temp = tempfile::tempdir().unwrap();
-        let item = Item {
+        let package = package(temp.path());
+        let item = || Item {
             path: "sce_sys".into(),
             directory: true,
             scope: ExtractionScope::All,
-            package: package(temp.path()),
+            package: package.clone(),
         };
         let target = temp.path().join("existing");
         fs::create_dir(&target).unwrap();
-        assert!(item.write(&target, &SilentProgress).is_err());
+        assert!(
+            !deliver(item(), &target, &SilentProgress)
+                .unwrap_err()
+                .is_empty()
+        );
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
         // A dismissed drag never opens the selected PKG.
-        fs::remove_file(item.package.path()).unwrap();
+        fs::remove_file(package.path()).unwrap();
         let (sender, requests) = mpsc::channel();
         sender.send(None).unwrap();
         assert!(matches!(
-            Transfer { item, requests }.run(&SilentProgress).unwrap(),
+            Transfer {
+                item: item(),
+                requests
+            }
+            .run(&SilentProgress)
+            .unwrap(),
             Outcome::DragDismissed
         ));
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
