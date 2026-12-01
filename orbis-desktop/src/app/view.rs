@@ -100,6 +100,7 @@ impl OrbisApp {
                         contents::BrowserAction::Back => self.contents = None,
                         #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
                         contents::BrowserAction::Drag(item) => {
+                            self.native_drag_position = ui.input(|i| i.pointer.interact_pos());
                             #[cfg(target_os = "linux")]
                             let result = self
                                 .linux_drag
