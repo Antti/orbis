@@ -151,12 +151,18 @@ public:
     HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
 };
 
+extern "C" IDataObject *orbis_create_explorer_offer(void *offer, int count) {
+    auto files = Make<VirtualFiles>(offer, count);
+    if (!files) orbis_release_offer(offer);
+    return files.Detach();
+}
+
 extern "C" HRESULT orbis_explorer_drag(INT_PTR hwnd, void *offer, int count) {
     HRESULT hr = OleInitialize(nullptr);
     if (FAILED(hr)) { orbis_release_offer(offer); return hr; }
     {
-        auto files = Make<VirtualFiles>(offer, count);
-        if (!files) orbis_release_offer(offer);
+        ComPtr<IDataObject> files;
+        files.Attach(orbis_create_explorer_offer(offer, count));
         auto source = Make<CopySource>();
         if (!files || !source) hr = E_OUTOFMEMORY;
         else if (GetAsyncKeyState(VK_LBUTTON) < 0) {
