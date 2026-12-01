@@ -1,10 +1,13 @@
 //! Outgoing file promises. The worker waits for a destination before reading the PKG.
+#[cfg(test)]
+mod fixtures;
+
 use crate::operations::{self, Failure, Operation, Outcome, OutputFolder, PackageSource, Result};
 use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     time::Duration,
@@ -25,6 +28,7 @@ impl Item {
         // Stage beside the drop so moving a completed folder does not copy its payload again.
         let stage = tempfile::Builder::new()
             .prefix(".orbis-drag-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
         let report = operations::extract_paths(
             &mut pkg,
@@ -172,13 +176,12 @@ unsafe extern "C" fn orbis_drag_release(sender: *mut Sender<DropRequest>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common;
     use orbis_cli::SilentProgress;
     use std::fs;
 
     fn package(root: &Path) -> PackageSource {
         let path = root.join("test.pkg");
-        fs::write(&path, common::pkg_with_sce_sys_file("payload.txt", b"game")).unwrap();
+        fs::write(&path, super::fixtures::pkg_with_empty_folder()).unwrap();
         let Outcome::Inspected(info) =
             operations::run(Operation::OpenPackage(path), &SilentProgress).unwrap()
         else {
@@ -220,6 +223,62 @@ mod tests {
             }
         }
         assert!(!temp.path().join("sce_sys").exists());
+    }
+
+    #[test]
+    fn folder_promises_preserve_standalone_and_nested_empty_directories_in_private_staging() {
+        struct ObserveStage<'a>(&'a Path, std::sync::atomic::AtomicBool);
+        impl ExtractProgress for ObserveStage<'_> {
+            fn is_cancelled(&self) -> bool {
+                let Some(stage) = fs::read_dir(self.0).unwrap().flatten().find(|entry| {
+                    entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b".orbis-drag-")
+                }) else {
+                    return false;
+                };
+                assert_eq!(
+                    stage.metadata().unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+                false
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let package = package(root.path());
+        for selection in ["sce_sys/empty", "sce_sys"] {
+            let destination = root.path().join(selection.rsplit('/').next().unwrap());
+            let progress = ObserveStage(root.path(), false.into());
+            let item = Item {
+                path: selection.into(),
+                package: package.clone(),
+                directory: true,
+                scope: ExtractionScope::Filesystem,
+            };
+            let (sender, requests) = mpsc::channel();
+            // Drive the same synchronous callback that AppKit invokes for a promise.
+            let path = CString::new(destination.as_os_str().as_bytes()).unwrap();
+            std::thread::scope(|threads| {
+                let receiver = threads.spawn(move || {
+                    let error = unsafe { orbis_drag_write(&sender, path.as_ptr()) };
+                    assert!(error.is_null());
+                });
+                Transfer { item, requests }.run(&progress).unwrap();
+                receiver.join().unwrap();
+            });
+            assert!(progress.1.load(std::sync::atomic::Ordering::Relaxed));
+            let empty = if selection == "sce_sys" {
+                assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+                assert_eq!(fs::read(destination.join("payload.txt")).unwrap(), b"game");
+                destination.join("empty")
+            } else {
+                destination
+            };
+            assert_eq!(fs::read_dir(empty).unwrap().count(), 0);
+        }
     }
 
     #[test]
