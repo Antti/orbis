@@ -109,7 +109,7 @@ impl LinuxDrag {
                 Ok(staged) => {
                     unsafe { orbis_linux_supply(source, staged.uri.as_ptr()) };
                     // A successful URI handoff can outlive the source process.
-                    staged.directory.keep();
+                    let _ = staged.directory.keep();
                     offer.supplied = true;
                 }
                 Err(TryRecvError::Disconnected) => {

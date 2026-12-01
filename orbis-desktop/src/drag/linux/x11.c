@@ -20,6 +20,8 @@ struct x11 {
     xcb_cursor_t allowed, denied;
     uint8_t escape;
     bool grabbed, accepted, dropped;
+    xcb_timestamp_t released, last_time;
+    uint32_t last_xy;
     time_t deadline;
     xcb_selection_request_event_t waiting[16];
     size_t count;
@@ -64,6 +66,7 @@ static void position(struct x11 *x, xcb_timestamp_t time) {
         cursor(x, false);
         message(x, ENTER, version << 24, x->a[URI], 0, 0);
     }
+    x->last_xy = xy; x->last_time = time;
     message(x, POSITION, 0, xy, time, x->a[COPY]);
 }
 static void notify(struct x11 *x, const xcb_selection_request_event_t *request, xcb_atom_t prop) {
@@ -106,6 +109,7 @@ static void end(struct source *s) {
     if (x->source) xcb_destroy_window(x->c, x->source);
     x->source = x->target = 0;
     x->accepted = x->dropped = false;
+    x->released = 0;
     xcb_flush(x->c);
 }
 static bool begin(struct source *s) {
@@ -152,19 +156,20 @@ static void dispatch(struct source *s) {
             if (!x->grabbed || b->detail != 1) break;
             if (motion) { position(x, motion); motion = 0; }
             ungrab(x);
-            if (x->target && x->accepted) {
-                message(x, DROP, 0, b->time, 0, 0);
-                x->dropped = true;
-                x->deadline = time(NULL) + 30;
-            } else s->active = false;
+            if (!x->target) { s->active = false; break; }
+            x->released = b->time;
+            // A file manager may initially reject the drag while it inspects the URI.
+            // Remember where the user released the button while that request is pending.
+            x->deadline = time(NULL) + 2;
+            message(x, POSITION, 0, x->last_xy, x->released, x->a[COPY]);
             break;
         }
         case XCB_CLIENT_MESSAGE: {
             xcb_client_message_event_t *m = (void *)event;
             if (m->window != x->source || m->data.data32[0] != x->target) break;
-            if (m->type == x->a[STATUS] && x->grabbed) {
+            if (m->type == x->a[STATUS] && !x->dropped) {
                 x->accepted = (m->data.data32[1] & 1) && m->data.data32[4] == x->a[COPY];
-                cursor(x, x->accepted);
+                if (x->grabbed) cursor(x, x->accepted);
             } else if (m->type == x->a[FINISHED] && x->dropped) s->active = false;
             break;
         }
@@ -180,9 +185,17 @@ static void dispatch(struct source *s) {
     if (motion && x->grabbed && s->active) position(x, motion);
     if (s->uri && x->count) {
         while (x->count) reply(x, &x->waiting[--x->count]);
+        // GTK reevaluates the target on a position event after reading the file list.
+        // This also works when the pointer remains still for the whole extraction.
+        if (!x->dropped) message(x, POSITION, 0, x->last_xy, x->last_time, x->a[COPY]);
         x->deadline = time(NULL) + 30;
     }
-    if (x->dropped && !x->count && time(NULL) >= x->deadline) s->active = false;
+    if (s->active && x->released && x->accepted && !x->dropped) {
+        message(x, DROP, 0, x->released, 0, 0);
+        x->dropped = true;
+        x->deadline = time(NULL) + 30;
+    }
+    if (x->released && !x->count && time(NULL) >= x->deadline) s->active = false;
     if (xcb_connection_has_error(x->c)) s->active = false;
     if (!s->active && x->source) end(s);
     xcb_flush(x->c);
