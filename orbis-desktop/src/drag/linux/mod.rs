@@ -45,8 +45,8 @@ impl LinuxDrag {
                 orbis_attach_wayland(d.display.as_ptr(), w.surface.as_ptr())
             },
             (Ok(RawDisplayHandle::Xlib(d)), Ok(RawWindowHandle::Xlib(w)))
-                if d.display.is_some() =>
-            unsafe { orbis_attach_x11(d.display.unwrap().as_ptr(), w.window as usize) },
+                if let Some(display) = d.display =>
+            unsafe { orbis_attach_x11(display.as_ptr(), w.window as usize) },
             _ => std::ptr::null_mut(),
         };
         Self {
@@ -201,14 +201,14 @@ impl Staged {
         fs::create_dir(&data)?;
         item.extract(&data, progress)?;
         let path = data.join(&item.path);
-        let encoding = percent_encoding::NON_ALPHANUMERIC
+        const PATH_ENCODING: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
             .remove(b'/')
             .remove(b'-')
             .remove(b'.')
             .remove(b'_')
             .remove(b'~');
         let escaped =
-            percent_encoding::percent_encode(path.as_os_str().as_encoded_bytes(), &encoding);
+            percent_encoding::percent_encode(path.as_os_str().as_encoded_bytes(), PATH_ENCODING);
         fs::File::create(directory.path().join("handed-off"))?;
         Ok(Self {
             uri: CString::new(format!("file://{escaped}\r\n"))?,
