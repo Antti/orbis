@@ -64,9 +64,6 @@ pub enum OpenPkgError {
     #[snafu(display("cannot inspect input file"))]
     Metadata { source: std::io::Error },
 
-    #[snafu(display("The selected PKG changed. Reopen the package to inspect it again."))]
-    PackageChanged,
-
     #[snafu(display("failed to open file"))]
     OpenFile { source: std::io::Error },
 
@@ -135,6 +132,17 @@ pub struct SelectedPackageFile {
     modified: std::time::SystemTime,
 }
 
+/// Errors from inspecting a previously selected package file.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+pub enum SelectedPackageError {
+    #[snafu(context(false), display("{source}"))]
+    Open { source: OpenPkgError },
+
+    #[snafu(display("The selected PKG changed. Reopen the package to inspect it again."))]
+    PackageChanged,
+}
+
 impl SelectedPackageFile {
     pub fn open(path: &Path) -> Result<Self, OpenPkgError> {
         let file = open_regular(path)?;
@@ -156,7 +164,7 @@ impl SelectedPackageFile {
     ///
     /// # Safety
     /// As with [`inspect_pkg`], the file must remain unchanged while the mapping is in use.
-    pub unsafe fn inspect(&self) -> Result<MappedPackage, OpenPkgError> {
+    pub unsafe fn inspect(&self) -> Result<MappedPackage, SelectedPackageError> {
         let current = cap_std::fs::File::from_std(open_regular(&self.path)?);
         let same = fs_output::file_identity(&self.file).context(MetadataSnafu)?
             == fs_output::file_identity(&current).context(MetadataSnafu)?;
@@ -167,6 +175,6 @@ impl SelectedPackageFile {
                 && self.modified == metadata.modified().context(MetadataSnafu)?,
             PackageChangedSnafu
         );
-        unsafe { map_pkg(&current) }
+        unsafe { map_pkg(&current) }.map_err(SelectedPackageError::from)
     }
 }
