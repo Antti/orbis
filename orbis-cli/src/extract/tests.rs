@@ -389,6 +389,43 @@ fn cancellation_between_chunks_preserves_the_destination() {
 }
 
 #[test]
+fn cancelling_directory_only_extraction_stops_at_the_created_directory() {
+    struct CancelAfterDirectory(PathBuf);
+    impl ExtractProgress for CancelAfterDirectory {
+        fn is_cancelled(&self) -> bool {
+            self.0.is_dir()
+        }
+    }
+
+    // uroot/selected contains a single empty directory.
+    let mut children = [0; BS];
+    dirent(&mut children, 3, 3, "empty");
+    let mut inner = pfs("selected", &children, false);
+    le64(&mut inner, 0x30, 4);
+    for inode in [2, 3] {
+        let offset = BS + inode * 168;
+        inner[offset..offset + 2].copy_from_slice(&0x4000u16.to_le_bytes());
+    }
+    dirent(&mut inner[3 * BS..], 2, 3, "selected");
+    let package = Pkg::new(pkg(inner)).unwrap();
+    for cancel_after in ["selected", "selected/empty"] {
+        let output = tempfile::tempdir().unwrap();
+        let progress = CancelAfterDirectory(output.path().join(cancel_after));
+        let result = PkgExtractor::new(&package, progress, false).extract_paths(
+            output.path(),
+            ExtractionScope::Filesystem,
+            &["selected".into()],
+        );
+        assert!(matches!(result, Err(ExtractError::Cancelled)), "{result:?}");
+        assert!(output.path().join(cancel_after).is_dir());
+        assert_eq!(
+            output.path().join("selected/empty").exists(),
+            cancel_after == "selected/empty"
+        );
+    }
+}
+
+#[test]
 fn empty_filesystem_still_creates_output() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("empty");

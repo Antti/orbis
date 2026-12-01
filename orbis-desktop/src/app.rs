@@ -160,12 +160,17 @@ impl OrbisApp {
     fn close_package(&mut self) {
         let base = std::mem::take(&mut self.base);
         self.reset_package(UpdateBase::default());
-        if self.folder.is_none() && self.export.is_none() {
-            self.notice = None;
-            self.warnings = Details::default();
-            if let UpdateBase::Game(target) = base {
-                self.refresh_game(target);
+        if self.folder.is_some() {
+            return;
+        }
+        match (&mut self.export, base) {
+            (Some(export), UpdateBase::Game(target)) => export.return_to_game = Some(target),
+            (None, UpdateBase::Game(target)) => self.refresh_game(target),
+            (None, UpdateBase::Pick(_)) => {
+                self.notice = None;
+                self.warnings = Details::default();
             }
+            (Some(_), UpdateBase::Pick(_)) => {}
         }
     }
 

@@ -370,11 +370,14 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
                 .filter_map(|entry| entry.path.as_ref())
                 .chain(plan.filesystem.files.iter().map(|work| &work.output_path))
             {
+                check_cancelled(&self.progress)?;
                 output.check_file(path, policy)?;
             }
             for dir in &plan.filesystem.dirs {
+                check_cancelled(&self.progress)?;
                 output.create_dir(dir)?;
             }
+            check_cancelled(&self.progress)?;
         }
         let mut report = ExtractionReport::default();
         let total_bytes = plan
