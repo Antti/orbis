@@ -19,7 +19,9 @@ impl OrbisApp {
                     theme::package_mark(ui, 26.0);
                     ui.label(heading("Orbis", 18.0));
                     {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let layout =
+                            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true);
+                        ui.with_layout(layout, |ui| {
                             if self.folder.is_none()
                                 && self.export.is_none()
                                 && ui
@@ -29,6 +31,7 @@ impl OrbisApp {
                                     )
                                     .clicked()
                             {
+                                self.contents = None;
                                 self.export = Some(super::tools::ExportState::default());
                                 self.notice = None;
                             }
@@ -40,6 +43,16 @@ impl OrbisApp {
                                 .clicked()
                             {
                                 self.choose_game(frame);
+                            }
+                            if self.package.is_some()
+                                && ui
+                                    .add_enabled(
+                                        self.job.is_none() && !self.close_after_job,
+                                        egui::Button::new("Close PKG"),
+                                    )
+                                    .clicked()
+                            {
+                                self.close_package();
                             }
                             if ui
                                 .add_enabled(self.job.is_none(), egui::Button::new("Open PKG…"))
@@ -72,6 +85,21 @@ impl OrbisApp {
                     .inner_margin(egui::Margin::symmetric(20, 12)),
             )
             .show(ui, |ui| {
+                if let Some(browser) = &mut self.contents {
+                    if self.notice.is_some() {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.result_details(ui));
+                        return;
+                    }
+                    let back = ui
+                        .add_enabled_ui(self.job.is_none() && !self.close_after_job, |ui| {
+                            browser.show(ui)
+                        })
+                        .inner;
+                    if back {
+                        self.contents = None;
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -103,7 +131,7 @@ impl OrbisApp {
             ui.label(heading("Install update", 21.0));
             path_label(ui, base.path(), "Game folder: ");
             if let Some(info) = &self.package {
-                path_label(ui, &info.path, "Selected PKG: ");
+                path_label(ui, info.path(), "Selected PKG: ");
             }
             ui.add_enabled_ui(idle, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -111,8 +139,7 @@ impl OrbisApp {
                         self.choose_package(frame, UpdateBase::Game(base.clone()));
                     }
                     if ui.button("Back to game").clicked() {
-                        self.reset_package(UpdateBase::default());
-                        self.refresh_game(base);
+                        self.close_package();
                     }
                 });
             });
@@ -182,8 +209,9 @@ impl OrbisApp {
         });
     }
 
-    fn package_summary(&self, ui: &mut egui::Ui) {
+    fn package_summary(&mut self, ui: &mut egui::Ui) {
         let info = self.package.as_ref().unwrap();
+        let mut browse = false;
         ui.horizontal(|ui| {
             if let Some(texture) = &self.artwork {
                 ui.add(
@@ -197,8 +225,18 @@ impl OrbisApp {
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(egui::Label::new(heading(&info.title, 21.0)).truncate())
-                    .on_hover_text(&info.title);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    browse = ui
+                        .add_enabled(
+                            self.job.is_none() && self.notice.is_none() && !self.close_after_job,
+                            egui::Button::new("Browse contents…"),
+                        )
+                        .clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(heading(&info.title, 21.0)).truncate())
+                            .on_hover_text(&info.title);
+                    });
+                });
                 ui.label(format!("{} · {}", info.kind, info.title_id));
                 let metadata = format!(
                     "App version {}  ·  {}  ·  Minimum system {}",
@@ -215,10 +253,13 @@ impl OrbisApp {
             detail(ui, "Region from ID", info.region.unwrap_or("Unknown"));
             detail(ui, "Metadata entries", &info.metadata_entries.to_string());
             detail(ui, "Integrity", self.verification.as_ref().map_or("Not checked", |r| r.title()));
-            detail(ui, "Package file", &info.path.display().to_string());
+            detail(ui, "Package file", &info.path().display().to_string());
             ui.label(muted(ui, "Region is inferred from the content ID. The system version is declared by the package; neither establishes emulator compatibility.").size(12.0));
             if let Some(error) = info.update.readiness.rejection() { ui.label(muted(ui, operations::Failure::from_error(error).details).size(12.0)); }
         });
+        if browse {
+            self.start(Operation::Browse(info.source(self.passcode.clone())));
+        }
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -454,6 +495,12 @@ impl OrbisApp {
             }
             return;
         }
+        if let Some(browser) = &mut self.contents {
+            if let Some(operation) = browser.footer(ui, frame) {
+                self.start(operation);
+            }
+            return;
+        }
         if self.export.is_some() {
             self.export_footer(ui, frame);
             return;
@@ -465,7 +512,7 @@ impl OrbisApp {
         let Some(package) = &self.package else {
             return;
         };
-        let source = PackageSource::new(package.path.clone(), self.passcode.clone());
+        let source = package.source(self.passcode.clone());
         ui.horizontal(|ui| {
             let caption = match self.action {
                 Action::Verify => "Verification does not write package data.",

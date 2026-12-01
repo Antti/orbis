@@ -389,6 +389,43 @@ fn cancellation_between_chunks_preserves_the_destination() {
 }
 
 #[test]
+fn cancelling_directory_only_extraction_stops_at_the_created_directory() {
+    struct CancelAfterDirectory(PathBuf);
+    impl ExtractProgress for CancelAfterDirectory {
+        fn is_cancelled(&self) -> bool {
+            self.0.is_dir()
+        }
+    }
+
+    // uroot/selected contains a single empty directory.
+    let mut children = [0; BS];
+    dirent(&mut children, 3, 3, "empty");
+    let mut inner = pfs("selected", &children, false);
+    le64(&mut inner, 0x30, 4);
+    for inode in [2, 3] {
+        let offset = BS + inode * 168;
+        inner[offset..offset + 2].copy_from_slice(&0x4000u16.to_le_bytes());
+    }
+    dirent(&mut inner[3 * BS..], 2, 3, "selected");
+    let package = Pkg::new(pkg(inner)).unwrap();
+    for cancel_after in ["selected", "selected/empty"] {
+        let output = tempfile::tempdir().unwrap();
+        let progress = CancelAfterDirectory(output.path().join(cancel_after));
+        let result = PkgExtractor::new(&package, progress, false).extract_paths(
+            output.path(),
+            ExtractionScope::Filesystem,
+            &["selected".into()],
+        );
+        assert!(matches!(result, Err(ExtractError::Cancelled)), "{result:?}");
+        assert!(output.path().join(cancel_after).is_dir());
+        assert_eq!(
+            output.path().join("selected/empty").exists(),
+            cancel_after == "selected/empty"
+        );
+    }
+}
+
+#[test]
 fn empty_filesystem_still_creates_output() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("empty");
@@ -483,4 +520,70 @@ fn resume_precedes_overwrite_and_disabling_it_restores_the_builder_policy() {
             .extract(dir.path())
             .is_err()
     );
+}
+
+#[test]
+fn large_folder_selection_keeps_only_requested_directories_and_file_parents() {
+    let roots = [
+        "world/textures".into(),
+        "config/options.ini".into(),
+        "empty".into(),
+    ];
+    let mut selection = Selection::new(&roots).unwrap();
+    let files = (0..50_000)
+        .map(|i| PathBuf::from(format!("world/textures/{i}.bin")))
+        .chain([
+            PathBuf::from("config/options.ini"),
+            PathBuf::from("unrelated/file"),
+        ])
+        .collect();
+    let files = selection
+        .filter(files, |p| Some(p.as_path()), &SilentProgress)
+        .unwrap();
+    assert_eq!(files.len(), 50_001);
+    let dirs = (0..10_000)
+        .map(|i| PathBuf::from(format!("sibling-{i}")))
+        .chain(
+            [
+                "world",
+                "world/textures",
+                "world/textures/empty",
+                "config",
+                "empty",
+            ]
+            .map(PathBuf::from),
+        )
+        .collect();
+    let dirs = selection
+        .filter_dirs(dirs, files.iter().map(|p| p.as_path()), &SilentProgress)
+        .unwrap();
+    assert_eq!(
+        dirs,
+        [
+            "world",
+            "world/textures",
+            "world/textures/empty",
+            "config",
+            "empty"
+        ]
+        .map(PathBuf::from)
+    );
+    selection.require_found(&roots).unwrap();
+}
+
+#[test]
+fn cancellation_during_filesystem_indexing_is_reported_to_the_extractor() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CancelDuringIndex(AtomicUsize);
+    impl ExtractProgress for CancelDuringIndex {
+        fn is_cancelled(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed) >= 2
+        }
+    }
+    let package = Pkg::new(pkg(pfs("asset", b"data", false))).unwrap();
+    let extractor = PkgExtractor::new(&package, CancelDuringIndex(AtomicUsize::new(0)), false);
+    assert!(matches!(
+        extractor.list_files(),
+        Err(ExtractError::Cancelled)
+    ));
 }

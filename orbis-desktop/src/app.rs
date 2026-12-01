@@ -1,9 +1,10 @@
 use crate::{
-    operations::{self, Operation, Outcome, OutputFolder, PackageInfo, PackageSource, human_size},
+    operations::{self, Operation, Outcome, OutputFolder, PackageInfo, human_size},
     worker::{Details, Job},
 };
 use eframe::egui;
 
+mod contents;
 mod game;
 #[cfg(test)]
 mod tests;
@@ -85,6 +86,7 @@ pub struct OrbisApp {
     ctx: egui::Context,
     package: Option<PackageInfo>,
     artwork: Option<egui::TextureHandle>,
+    contents: Option<contents::ContentsBrowser>,
     action: Action,
     parent: Option<PathBuf>,
     folder_name: String,
@@ -134,8 +136,8 @@ impl OrbisApp {
         self.reset_passcode_input();
         self.verification = None;
         self.refreshing_package = false;
-        self.export = None;
         self.package = None;
+        self.contents = None;
         self.artwork = None;
         self.parent = None;
         if !matches!((&self.base, &base), (UpdateBase::Game(old), UpdateBase::Game(new)) if old.path() == new.path())
@@ -144,14 +146,32 @@ impl OrbisApp {
         }
         self.base = base;
         self.update_target = UpdateTargetState::Unchecked;
-        self.folder = None;
         self.folder_name.clear();
         self.resume = false;
     }
 
     fn open_package(&mut self, path: PathBuf, base: UpdateBase) {
+        self.export = None;
+        self.folder = None;
         self.reset_package(base);
-        self.start(Operation::Inspect(PackageSource::new(path, None)));
+        self.start(Operation::OpenPackage(path));
+    }
+
+    fn close_package(&mut self) {
+        let base = std::mem::take(&mut self.base);
+        self.reset_package(UpdateBase::default());
+        if self.folder.is_some() {
+            return;
+        }
+        match (&mut self.export, base) {
+            (Some(export), UpdateBase::Game(target)) => export.return_to_game = Some(target),
+            (None, UpdateBase::Game(target)) => self.refresh_game(target),
+            (None, UpdateBase::Pick(_)) => {
+                self.notice = None;
+                self.warnings = Details::default();
+            }
+            (Some(_), UpdateBase::Pick(_)) => {}
+        }
     }
 
     fn start(&mut self, operation: Operation) {
@@ -248,7 +268,7 @@ impl OrbisApp {
                         Action::Extract
                     };
                     self.folder_name = operations::suggested_folder(&info);
-                    self.parent = info.path.parent().map(PathBuf::from);
+                    self.parent = info.path().parent().map(PathBuf::from);
                 } else if self.action == Action::Update
                     && !info.update.readiness.has_update_metadata()
                 {
@@ -261,6 +281,9 @@ impl OrbisApp {
                 } else {
                     self.update_target = UpdateTargetState::Unchecked;
                 }
+            }
+            Ok(Outcome::Contents(listing)) => {
+                self.contents = Some(contents::ContentsBrowser::new(listing));
             }
             Ok(Outcome::UpdateTarget(Ok(target))) => {
                 self.base = match self.base {

@@ -1,0 +1,177 @@
+use super::{Failure, Operation, PackageSource, Result};
+use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope, ListedItem, PkgExtractor};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+};
+
+#[derive(Debug)]
+pub struct ContentPath {
+    pub path: String,
+    /// Directories have no individual file size.
+    pub bytes: Option<u64>,
+    /// Shared directories belong to both source views.
+    pub scope: ExtractionScope,
+}
+
+#[derive(Debug)]
+pub enum UnavailableLayer {
+    Metadata(String),
+    Filesystem(String),
+}
+
+#[derive(Debug)]
+pub struct PackageContents {
+    pub package: PackageSource,
+    pub items: Vec<ContentPath>,
+    pub unavailable: Option<UnavailableLayer>,
+    // Paths (including parent folders) that would request conflicting outputs in the combined view.
+    requires_layer: BTreeSet<String>,
+}
+
+impl PackageContents {
+    pub(super) fn read(package: PackageSource, progress: &impl ExtractProgress) -> Result<Self> {
+        let mut pkg = package.open()?;
+        let metadata = PkgExtractor::new(&pkg, progress, false)
+            .list_entries()
+            .map_err(|error| Failure::from_error(&error).details);
+        if progress.is_cancelled() {
+            return Err(ExtractError::Cancelled.into());
+        }
+        progress.phase("Reading game filesystem");
+        let filesystem: Result<Vec<ListedItem>> = (|| {
+            orbis_cli::prepare_filesystem(&mut pkg)?;
+            Ok(PkgExtractor::new(&pkg, progress, false).list_files()?)
+        })();
+        if progress.is_cancelled() {
+            return Err(ExtractError::Cancelled.into());
+        }
+        let filesystem = filesystem.map_err(|error| Failure::from_error(error.as_ref()).details);
+        let (entries, files, unavailable) = match (metadata, filesystem) {
+            (Ok(entries), Ok(files)) => (entries, files, None),
+            (Err(error), Ok(files)) => (Vec::new(), files, Some(UnavailableLayer::Metadata(error))),
+            (Ok(entries), Err(error)) => (
+                entries,
+                Vec::new(),
+                Some(UnavailableLayer::Filesystem(error)),
+            ),
+            (Err(metadata), Err(filesystem)) => {
+                return Err(
+                    format!("Package metadata: {metadata}\nGame filesystem: {filesystem}").into(),
+                );
+            }
+        };
+        let mut directories = BTreeSet::new();
+        let mut items = Vec::new();
+        for entry in entries {
+            let Some(path) = entry.path else { continue };
+            // The metadata table has no entries for parent directories.
+            for (end, _) in path.match_indices('/') {
+                directories.insert(path[..end].to_owned());
+            }
+            items.push(ContentPath {
+                path,
+                bytes: Some(entry.size),
+                scope: ExtractionScope::Metadata,
+            });
+        }
+        items.extend(directories.into_iter().map(|path| ContentPath {
+            path,
+            bytes: None,
+            scope: ExtractionScope::Metadata,
+        }));
+        let mut listing = Self {
+            package,
+            items,
+            unavailable,
+            requires_layer: BTreeSet::new(),
+        };
+        listing.add_filesystem(files, progress)?;
+        listing.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        if progress.is_cancelled() {
+            return Err(ExtractError::Cancelled.into());
+        }
+        Ok(listing)
+    }
+
+    fn add_filesystem(
+        &mut self,
+        files: Vec<ListedItem>,
+        progress: &impl ExtractProgress,
+    ) -> Result<()> {
+        // Use the extractor's case-insensitive output namespace when comparing layers.
+        let metadata: HashMap<_, _> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| (entry.path.to_lowercase(), i))
+            .collect();
+        for file in files {
+            if progress.is_cancelled() {
+                return Err(ExtractError::Cancelled.into());
+            }
+            let Some(path) = file.path else { continue };
+            if let Some(&index) = metadata.get(&path.to_lowercase()) {
+                let entry = &mut self.items[index];
+                if entry.path == path && entry.bytes.is_none() && file.is_directory {
+                    entry.scope = ExtractionScope::All;
+                    continue;
+                }
+                for name in [&entry.path, &path] {
+                    self.requires_layer.insert(name.clone());
+                    for (end, _) in name.match_indices('/') {
+                        self.requires_layer.insert(name[..end].to_owned());
+                    }
+                }
+            }
+            self.items.push(ContentPath {
+                path,
+                bytes: (!file.is_directory).then_some(file.size),
+                scope: ExtractionScope::Filesystem,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn has_overlaps(&self) -> bool {
+        !self.requires_layer.is_empty()
+    }
+
+    pub fn selectable(&self, scope: ExtractionScope, path: &str) -> bool {
+        scope != ExtractionScope::All || !self.requires_layer.contains(path)
+    }
+
+    pub fn extract_selected(
+        &self,
+        view: ExtractionScope,
+        paths: &BTreeSet<String>,
+        output: PathBuf,
+    ) -> Option<Operation> {
+        // An empty path list means "everything" to the extractor.
+        let mut scope = None;
+        for path in paths {
+            if !self.selectable(view, path) {
+                return None;
+            }
+            let source = if view == ExtractionScope::All {
+                let index = self
+                    .items
+                    .binary_search_by(|item| item.path.cmp(path))
+                    .ok()?;
+                self.items[index].scope
+            } else {
+                view
+            };
+            scope = Some(match scope {
+                Some(previous) if previous != source => ExtractionScope::All,
+                _ => source,
+            });
+        }
+        Some(Operation::ExtractSelected {
+            package: self.package.clone(),
+            scope: scope?,
+            paths: paths.iter().cloned().collect(),
+            output,
+        })
+    }
+}

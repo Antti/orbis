@@ -178,6 +178,7 @@ impl OrbisApp {
     }
 
     pub(super) fn open_game(&mut self, base: PathBuf) {
+        self.contents = None;
         if matches!(self.base, UpdateBase::Game(_)) {
             self.reset_package(UpdateBase::default());
         }

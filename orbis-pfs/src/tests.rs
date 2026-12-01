@@ -256,6 +256,101 @@ fn pfsc_bytes(contents: &[u8], compressed: bool) -> Vec<u8> {
     bytes
 }
 
+/// Request cancellation after a successful read and catch any subsequent I/O.
+struct CancelAfterRead<'a> {
+    image: UnencryptedSlice<'a>,
+    offset: u64,
+    cancelled: &'a std::sync::atomic::AtomicBool,
+}
+
+impl Image for CancelAfterRead<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(
+            !self.cancelled.load(Relaxed),
+            "read at {offset} after cancellation"
+        );
+        let n = self.image.read_at(offset, buf)?;
+        if offset == self.offset {
+            self.cancelled.store(true, Relaxed);
+        }
+        Ok(n)
+    }
+
+    fn len(&self) -> u64 {
+        self.image.len()
+    }
+}
+
+#[test]
+fn cancelling_an_inode_table_or_indirect_map_stops_indexing() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let count = 12 + BLOCK_SIZE / 36 + 1;
+    let bytes = authenticated_pfs(count, false);
+    // The first inode-table block and the first indirect pointer block.
+    for block in [1, 4 + count] {
+        let cancelled = AtomicBool::new(false);
+        let image = CancelAfterRead {
+            image: UnencryptedSlice::new(&bytes),
+            offset: (block * BLOCK_SIZE) as u64,
+            cancelled: &cancelled,
+        };
+        let error = open_image_with_cancel(image, || cancelled.load(Relaxed)).unwrap_err();
+        assert!(snafu::ChainCompat::new(&error).any(|cause| cause.is::<Cancelled>()));
+    }
+}
+
+#[test]
+fn cancellation_is_observed_before_opening_an_empty_directory() {
+    let mut bytes = pfs_bytes(&[], false);
+    let root = inode_offset(0, false);
+    put_u64(&mut bytes, root + 8, 0);
+    put_u64(&mut bytes, root + 16, 0);
+    put_u32(&mut bytes, root + 96, 0);
+    let root = open_slice(&bytes, None).unwrap().root();
+    assert!(root.open().unwrap().is_empty());
+    assert!(matches!(
+        root.open_with_cancel(|| true),
+        Err(directory::OpenError::Cancelled { .. })
+    ));
+}
+
+#[test]
+fn cancelling_a_directory_read_stops_before_its_next_block() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let mut bytes = pfs_bytes(b"hello", false);
+    let root = inode_offset(0, false);
+    put_u64(&mut bytes, root + 8, (2 * BLOCK_SIZE) as u64);
+    put_u32(&mut bytes, root + 96, 2);
+    let cancelled = AtomicBool::new(false);
+    let image = CancelAfterRead {
+        image: UnencryptedSlice::new(&bytes),
+        offset: (2 * BLOCK_SIZE) as u64,
+        cancelled: &cancelled,
+    };
+    let pfs = open_image(image).unwrap();
+    assert!(matches!(
+        pfs.root().open_with_cancel(|| cancelled.load(Relaxed)),
+        Err(directory::OpenError::Cancelled { .. })
+    ));
+}
+
+#[test]
+fn cancelling_the_compressed_image_index_stops_before_its_next_chunk() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let bytes = pfsc_bytes(&vec![0; 1024 * BLOCK_SIZE], false);
+    let cancelled = AtomicBool::new(false);
+    let image = CancelAfterRead {
+        image: UnencryptedSlice::new(&bytes),
+        offset: 48,
+        cancelled: &cancelled,
+    };
+    assert!(matches!(
+        PfscImage::open_with_cancel(image, || cancelled.load(Relaxed)),
+        Err(pfsc::OpenError::Cancelled { .. })
+    ));
+}
+
 #[test]
 fn unsigned_and_signed_files_support_positional_and_cursor_reads() {
     let contents: Vec<u8> = (0..BLOCK_SIZE + 29).map(|i| (i % 251) as u8).collect();

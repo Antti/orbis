@@ -5,6 +5,12 @@ use std::{fs, sync::atomic::Ordering};
 
 use crate::{common, features};
 
+impl PackageInfo {
+    pub(crate) fn file_weak_ref(&self) -> std::sync::Weak<SelectedPackageFile> {
+        Arc::downgrade(&self.file)
+    }
+}
+
 fn package(root: &Path) -> PathBuf {
     let path = root.join("game.pkg");
     fs::write(&path, common::update("01.01", "new.txt", b"NEW DATA")).unwrap();
@@ -12,7 +18,17 @@ fn package(root: &Path) -> PathBuf {
 }
 
 fn source(path: &Path) -> PackageSource {
-    PackageSource::new(path.to_owned(), None)
+    PackageSource::select(path).unwrap()
+}
+
+fn browse(path: &Path) -> PackageContents {
+    let info = inspect(&source(path)).unwrap();
+    let Outcome::Contents(contents) =
+        run(Operation::Browse(info.source(None)), &SilentProgress).unwrap()
+    else {
+        panic!("expected package contents");
+    };
+    contents
 }
 
 fn readable_update(path: &Path) -> UpdatePackage {
@@ -39,13 +55,13 @@ fn update_preview(path: &Path, base: &Path, mode: install::InstallMode) -> Box<U
 }
 
 fn verify_report(
-    path: &Path,
+    source: PackageSource,
     metadata_only: bool,
     progress: &impl ExtractProgress,
 ) -> Box<VerificationReport> {
     let Outcome::Verified(report) = run(
         Operation::Verify {
-            source: source(path),
+            source,
             metadata_only,
         },
         progress,
@@ -62,7 +78,7 @@ fn skipped_readability_makes_a_report_incomplete_even_when_all_hashes_pass() {
     let path = dir.path().join("locked.pkg");
     fs::write(&path, features::signed_pkg_with_metadata(true)).unwrap();
     for metadata_only in [true, false] {
-        let report = verify_report(&path, metadata_only, &SilentProgress);
+        let report = verify_report(source(&path), metadata_only, &SilentProgress);
         assert_eq!(report.status, "incomplete");
         assert_eq!(report.summary.unavailable, 0);
         assert_eq!(report.summary.failed, 0);
@@ -83,7 +99,7 @@ fn desktop_verification_distinguishes_complete_incomplete_failed_and_cancelled()
     let bytes = features::signed_pkg();
     fs::write(&path, &bytes).unwrap();
     for metadata_only in [true, false] {
-        let report = verify_report(&path, metadata_only, &SilentProgress);
+        let report = verify_report(source(&path), metadata_only, &SilentProgress);
         assert_eq!(report.status, "complete");
         assert!(report.summary.digests > 0);
         assert_eq!(report.summary.unavailable, 0);
@@ -95,7 +111,7 @@ fn desktop_verification_distinguishes_complete_incomplete_failed_and_cancelled()
     missing[0x100..0x180].fill(0);
     missing[0xfe0..0x1000].fill(0);
     fs::write(&path, missing).unwrap();
-    let report = verify_report(&path, false, &SilentProgress);
+    let report = verify_report(source(&path), false, &SilentProgress);
     assert_eq!(report.status, "incomplete");
     assert!(report.summary.unavailable > 0);
     assert!(!report.unavailable_reasons.is_empty());
@@ -103,15 +119,20 @@ fn desktop_verification_distinguishes_complete_incomplete_failed_and_cancelled()
     let mut corrupt = bytes;
     corrupt[0x1a50] ^= 1;
     fs::write(&path, corrupt).unwrap();
-    let report = verify_report(&path, false, &SilentProgress);
+    let report = verify_report(source(&path), false, &SilentProgress);
     assert_eq!(report.status, "failed");
     assert_eq!(report.summary.failed, 1);
     assert!(report.error.as_ref().unwrap().contains("SHA-256 mismatch"));
     let progress = Progress::default();
     progress.cancelled.store(true, Ordering::Relaxed);
-    assert_eq!(verify_report(&path, false, &progress).status, "interrupted");
     assert_eq!(
-        verify_report(&dir.path().join("absent.pkg"), false, &SilentProgress).status,
+        verify_report(source(&path), false, &progress).status,
+        "interrupted"
+    );
+    let selected = source(&path);
+    fs::rename(&path, dir.path().join("moved.pkg")).unwrap();
+    assert_eq!(
+        verify_report(selected, false, &SilentProgress).status,
         "failed"
     );
 }
@@ -123,10 +144,10 @@ fn metadata_verification_excludes_game_data_and_reports_save_without_overwriting
     let mut bytes = features::signed_pkg();
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(&path, &bytes).unwrap();
-    let report = verify_report(&path, true, &SilentProgress);
+    let report = verify_report(source(&path), true, &SilentProgress);
     assert_eq!(report.status, "complete");
     assert_eq!(
-        verify_report(&path, false, &SilentProgress).status,
+        verify_report(source(&path), false, &SilentProgress).status,
         "failed"
     );
     assert!(report.save(&path).is_err());
@@ -158,7 +179,7 @@ fn passcode_unlocks_inspection_and_extraction_and_wrong_values_never_fall_back()
     )
     .unwrap();
     assert!(!format!("{passcode:?}").contains("0123456789abcdef"));
-    let unlocked_source = PackageSource::new(path.clone(), Some(Arc::new(passcode)));
+    let unlocked_source = locked.source(Some(Arc::new(passcode)));
     let Outcome::Inspected(unlocked) =
         run(Operation::Inspect(unlocked_source.clone()), &SilentProgress).unwrap()
     else {
@@ -188,7 +209,7 @@ fn passcode_unlocks_inspection_and_extraction_and_wrong_values_never_fall_back()
     let untouched = dir.path().join("bad-output");
     let error = run(
         Operation::Extract {
-            source: PackageSource::new(path.clone(), Some(Arc::new(bad))),
+            source: locked.source(Some(Arc::new(bad))),
             output: untouched.clone(),
             resume: false,
         },
@@ -627,22 +648,78 @@ fn extraction_preserves_another_games_sfo_without_offering_to_open_it() {
 }
 
 #[test]
+fn selecting_a_shared_folder_extracts_its_metadata_and_game_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("game.pkg");
+    fs::write(
+        &path,
+        common::pkg_with_sce_sys_file("payload.txt", b"payload"),
+    )
+    .unwrap();
+    let contents = browse(&path);
+    assert_eq!(
+        contents
+            .items
+            .iter()
+            .filter(|i| i.path == "sce_sys")
+            .count(),
+        1
+    );
+    let output = temp.path().join("files");
+    let selection = ["sce_sys".to_owned()].into();
+    run(
+        contents
+            .extract_selected(ExtractionScope::All, &selection, output.clone())
+            .unwrap(),
+        &SilentProgress,
+    )
+    .unwrap();
+    assert_eq!(fs::read(output.join("sce_sys/param.sfo")).unwrap(), b"NEW");
+    assert_eq!(
+        fs::read(output.join("sce_sys/payload.txt")).unwrap(),
+        b"payload"
+    );
+}
+
+#[test]
+fn selected_extraction_rejects_a_replacement_with_the_same_name_size_and_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.pkg");
+    fs::write(&path, common::pkg(common::pfs("asset", b"old", false))).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let selection = ["asset".to_owned()].into();
+    let output = dir.path().join("out");
+    let extract = |contents: &PackageContents| {
+        run(
+            contents
+                .extract_selected(ExtractionScope::All, &selection, output.clone())
+                .unwrap(),
+            &SilentProgress,
+        )
+    };
+
+    let listing = browse(&path);
+    fs::rename(&path, dir.path().join("old.pkg")).unwrap();
+    fs::write(&path, common::pkg(common::pfs("asset", b"new", false))).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let error = extract(&listing).unwrap_err();
+    assert!(error.details.contains("selected PKG changed"), "{error:?}");
+    assert!(!output.exists());
+    extract(&browse(&path)).unwrap();
+    assert_eq!(fs::read(output.join("asset")).unwrap(), b"new");
+}
+
+#[test]
 fn complete_extraction_recognizes_a_base_sfo_from_the_inner_filesystem() {
-    use common::{BS, be32, dirent, le32, le64};
     let temp = tempfile::tempdir().unwrap();
     let metadata = common::sfo("CUSA00000", "gd", "01.00");
-    let mut image = common::pfs("param.sfo", &metadata, false);
-    // Insert a directory between uroot and the fixture's param.sfo.
-    image.resize(6 * BS, 0);
-    le64(&mut image, 0x28, 6);
-    le64(&mut image, 0x30, 4);
-    let dir_inode = BS + 3 * 168;
-    image.copy_within(BS + 168..BS + 2 * 168, dir_inode);
-    le32(&mut image, dir_inode + 100, 5);
-    dirent(&mut image[2 * BS..], 3, 3, "uroot");
-    dirent(&mut image[5 * BS..], 1, 3, "sce_sys");
-    let mut bytes = common::pkg(image);
-    be32(&mut bytes, 0x10, 2); // Keep the two key entries, omit the outer PARAM.SFO.
+    let mut bytes = common::pkg_with_sce_sys_file("param.sfo", &metadata);
+    common::be32(&mut bytes, 0x10, 2); // Keep the two key entries, omit the outer PARAM.SFO.
     let path = temp.path().join("base.pkg");
     fs::write(&path, bytes).unwrap();
     let output = temp.path().join("game");
@@ -820,7 +897,16 @@ fn refuses_a_changed_update_after_preview() {
         let path = package(dir.path());
         let preview = update_preview(&path, &base, mode);
 
+        // Preserve the file identity and timestamp to exercise the installer's
+        // own final check even when the source handle still matches.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path, common::update("01.02", "new.txt", b"NEW DATA")).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
         let failure = run(Operation::InstallUpdate(preview), &SilentProgress).unwrap_err();
         assert!(failure.details.contains("changed after the preview"));
         assert!(!base.join("new.txt").exists());
@@ -956,7 +1042,13 @@ fn invalid_inputs_and_unsafe_folder_names_are_rejected() {
     let path = dir.path().join("other.pkg");
     fs::write(&path, b"not a PS4 package").unwrap();
     assert!(run(Operation::Inspect(source(&path)), &SilentProgress).is_err());
-    assert!(run(Operation::Inspect(source(dir.path())), &SilentProgress).is_err());
+    assert!(
+        run(
+            Operation::OpenPackage(dir.path().to_owned()),
+            &SilentProgress
+        )
+        .is_err()
+    );
     for name in [
         "",
         "../base",
@@ -1140,11 +1232,13 @@ fn checking_an_existing_merge_needs_no_package_and_offers_recovery() {
         b"\"restore\"",
     )
     .unwrap();
-    let path = dir.path().join("missing.pkg");
+    let path = package(dir.path());
+    let selected = source(&path);
+    fs::rename(&path, dir.path().join("moved.pkg")).unwrap();
     let Outcome::GameStatus { status, .. } = run(
         Operation::PreviewUpdate {
             package: UpdatePackage::Readable {
-                source: source(&path),
+                source: selected,
                 id: *pkg.header().content_id(),
             },
             base: install::GameTarget::open(base.clone()),

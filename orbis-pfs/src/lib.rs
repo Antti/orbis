@@ -53,6 +53,17 @@ mod tests;
 #[doc = include_str!("../README.md")]
 mod readme {}
 
+/// A caller requested cancellation during a filesystem read.
+#[derive(Debug, Snafu)]
+#[snafu(display("filesystem read cancelled"))]
+pub struct Cancelled;
+
+impl Cancelled {
+    fn check(cancelled: &impl Fn() -> bool) -> Result<(), Self> {
+        if cancelled() { Err(Self) } else { Ok(()) }
+    }
+}
+
 /// Shared errors for PFS open operations.
 ///
 /// These errors can occur in both [`open_slice()`] and [`open_image()`] during
@@ -61,6 +72,9 @@ mod readme {}
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum OpenError {
+    #[snafu(context(false), display("{source}"))]
+    Cancelled { source: Cancelled },
+
     #[snafu(display("invalid block size"))]
     InvalidBlockSize,
 
@@ -248,6 +262,15 @@ pub fn open_slice<'a>(
     data: &'a [u8],
     ekpfs: Option<&[u8]>,
 ) -> Result<Arc<Pfs<'a>>, OpenSliceError> {
+    open_slice_with_cancel(data, ekpfs, || false)
+}
+
+/// Opens a slice-backed PFS, checking for cancellation while indexing the image.
+pub fn open_slice_with_cancel<'a>(
+    data: &'a [u8],
+    ekpfs: Option<&[u8]>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Arc<Pfs<'a>>, OpenSliceError> {
     // Parse header directly from the slice.
     let header = PfsHeader::from_bytes(data).context(open_slice_error::ReadHeaderFailedSnafu)?;
 
@@ -277,7 +300,7 @@ pub fn open_slice<'a>(
             (Box::new(image::UnencryptedSlice::new(data)), Some(data))
         };
 
-    Ok(open_inner(image, &header, backing_data)?)
+    Ok(open_inner(image, &header, backing_data, &cancelled)?)
 }
 
 /// Opens a PFS image for reading from any [`Image`](image::Image) implementation.
@@ -310,6 +333,15 @@ pub fn open_slice<'a>(
 /// # }
 /// ```
 pub fn open_image<'a>(image: impl image::Image + 'a) -> Result<Arc<Pfs<'a>>, OpenImageError> {
+    open_image_with_cancel(image, || false)
+}
+
+/// Opens a positional image, checking for cancellation while indexing the PFS.
+pub fn open_image_with_cancel<'a>(
+    image: impl image::Image + 'a,
+    cancelled: impl Fn() -> bool,
+) -> Result<Arc<Pfs<'a>>, OpenImageError> {
+    Cancelled::check(&cancelled).map_err(OpenError::from)?;
     // Read header via positional read.
     let mut header_buf = [0u8; header::HEADER_SIZE];
 
@@ -327,7 +359,7 @@ pub fn open_image<'a>(image: impl image::Image + 'a) -> Result<Arc<Pfs<'a>>, Ope
         }
     );
 
-    Ok(open_inner(Box::new(image), &header, None)?)
+    Ok(open_inner(Box::new(image), &header, None, &cancelled)?)
 }
 
 /// Shared implementation for [`open_slice()`] and [`open_image()`].
@@ -338,6 +370,7 @@ fn open_inner<'a>(
     image: Box<dyn image::Image + 'a>,
     header: &PfsHeader,
     data: Option<&'a [u8]>,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<Arc<Pfs<'a>>, OpenError> {
     let mode = header.mode();
     let block_size = header.block_size();
@@ -361,6 +394,7 @@ fn open_inner<'a>(
         InvalidInodeTableSnafu
     );
 
+    Cancelled::check(cancelled)?;
     // Read and parse all inodes.
     let mut inodes: Vec<Inode> = Vec::new();
     inodes
@@ -369,13 +403,14 @@ fn open_inner<'a>(
     let mut block_buf = vec![0; block_size as usize];
 
     for block_num in 0..inode_block_count {
+        Cancelled::check(cancelled)?;
         let offset = (block_size as u64) + (block_num as u64) * (block_size as u64);
 
         image
             .read_exact_at(offset, &mut block_buf)
             .context(ReadBlockFailedSnafu { block: block_num })?;
 
-        if parse_inodes_from_block(&block_buf, mode, &mut inodes, inode_count)? {
+        if parse_inodes_from_block(&block_buf, mode, &mut inodes, inode_count, cancelled)? {
             break;
         }
     }
@@ -384,7 +419,7 @@ fn open_inner<'a>(
     ensure!(super_root < inodes.len(), InvalidSuperRootSnafu);
 
     // Precompute block maps for all inodes.
-    let block_maps = precompute_block_maps(&inodes, image.as_ref(), block_size)?;
+    let block_maps = precompute_block_maps(&inodes, image.as_ref(), block_size, cancelled)?;
 
     Ok(Arc::new(Pfs {
         image,
@@ -401,12 +436,13 @@ fn precompute_block_maps(
     inodes: &[Inode],
     image: &dyn image::Image,
     block_size: u32,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<Vec<u32>>, OpenError> {
     let mut maps = Vec::with_capacity(inodes.len());
 
     for (i, inode) in inodes.iter().enumerate() {
         let block_map = inode
-            .load_block_map(image, block_size)
+            .load_block_map_with_cancel(image, block_size, cancelled)
             .context(LoadBlockMapFailedSnafu { inode: i })?;
         maps.push(block_map);
     }
@@ -423,6 +459,7 @@ fn parse_inodes_from_block(
     mode: Mode,
     inodes: &mut Vec<Inode>,
     inode_count: usize,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<bool, OpenError> {
     let reader = if mode.is_signed() {
         Inode::from_raw32_signed
@@ -433,6 +470,7 @@ fn parse_inodes_from_block(
     let mut src = block_data;
 
     while inodes.len() < inode_count {
+        Cancelled::check(cancelled)?;
         let inode = match reader(inodes.len(), &mut src) {
             Ok(v) => v,
             Err(inode::FromRawError::TooSmall) => {

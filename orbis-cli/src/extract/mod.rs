@@ -12,7 +12,7 @@ use crate::progress::ExtractProgress;
 use orbis_pfs::image::Image;
 use orbis_pkg::{Pkg, entry::PkgEntry};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,24 @@ use std::path::{Path, PathBuf};
 pub struct ExtractOptions {
     pub metadata_only: bool,
     pub paths: Vec<String>,
+}
+
+/// The package layers included when extracting paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtractionScope {
+    All,
+    Metadata,
+    Filesystem,
+}
+
+impl ExtractOptions {
+    fn scope(&self) -> ExtractionScope {
+        if self.metadata_only {
+            ExtractionScope::Metadata
+        } else {
+            ExtractionScope::All
+        }
+    }
 }
 
 /// A path that could not be extracted or checked.
@@ -98,13 +116,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
 
     /// Extracts only metadata, directly into the supplied directory.
     pub fn extract_entries(&self, output: impl AsRef<Path>) -> Result<(), ExtractError> {
-        let plan = self.plan(
-            &ExtractOptions {
-                metadata_only: true,
-                paths: vec![],
-            },
-            false,
-        )?;
+        let plan = self.plan(ExtractionScope::Metadata, &[], false)?;
         complete(self.run(plan, Some(output.as_ref()))?)
     }
 
@@ -112,7 +124,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
     pub fn extract_pfs(&self, output: impl AsRef<Path>) -> Result<(), ExtractError> {
         let plan = Plan {
             entries: vec![],
-            filesystem: read_filesystem(self.pkg)?,
+            filesystem: self.filesystem()?,
         };
         complete(self.run(plan, Some(output.as_ref()))?)
     }
@@ -123,14 +135,24 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
         output: impl AsRef<Path>,
         options: &ExtractOptions,
     ) -> Result<ExtractionReport, ExtractError> {
-        let plan = self.plan(options, true)?;
+        self.extract_paths(output, options.scope(), &options.paths)
+    }
+
+    /// Extracts paths from the specified layer(s). An empty path list selects the whole scope.
+    pub fn extract_paths(
+        &self,
+        output: impl AsRef<Path>,
+        scope: ExtractionScope,
+        paths: &[String],
+    ) -> Result<ExtractionReport, ExtractError> {
+        let plan = self.plan(scope, paths, true)?;
         self.run(plan, Some(output.as_ref()))
     }
 
     /// Reads and decompresses selected data without writing output files.
     /// This does not validate signatures, MACs, licenses, or authenticity.
     pub fn verify(&self, options: &ExtractOptions) -> Result<ExtractionReport, ExtractError> {
-        let plan = self.plan(options, true)?;
+        let plan = self.plan(options.scope(), &options.paths, true)?;
         self.run(plan, None)
     }
 
@@ -147,7 +169,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
         metadata_only: bool,
         mut observer: impl FnMut(&str, orbis_integrity::Check<'_>) -> io::Result<()>,
     ) -> Result<IntegrityReport, ExtractError> {
-        self.check_cancelled()?;
+        check_cancelled(&self.progress)?;
         self.progress.phase("Checking stored PKG digests");
         let digests = self
             .pkg
@@ -180,7 +202,8 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
                 )
                 .map_err(integrity_error)?;
             }
-            let outer = filesystem::open_outer_filesystem(self.pkg)?;
+            let outer =
+                filesystem::open_outer_filesystem(self.pkg, &self.progress).map_err(pfs_error)?;
             let report = outer
                 .verify_integrity_with(
                     key,
@@ -190,7 +213,8 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
                 .map_err(integrity_error)?;
             result.macs += report.checked;
             result.missing += report.missing;
-            let inner = filesystem::open_inner_filesystem(&outer)?;
+            let inner =
+                filesystem::open_inner_filesystem(&outer, &self.progress).map_err(pfs_error)?;
             let report = inner
                 .verify_integrity_with(
                     key,
@@ -223,7 +247,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
 
     /// Lists filesystem paths without extracting their contents.
     pub fn list_files(&self) -> Result<Vec<ListedItem>, ExtractError> {
-        let filesystem = read_filesystem(self.pkg)?;
+        let filesystem = self.filesystem()?;
         let mut items: Vec<_> = filesystem
             .dirs
             .iter()
@@ -248,11 +272,16 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
         Ok(items)
     }
 
+    fn filesystem(&self) -> Result<Filesystem<'a>, ExtractError> {
+        read_filesystem(self.pkg, &self.progress).map_err(pfs_error)
+    }
+
     fn entries(&self, prefix: bool) -> Result<Vec<EntryWork>, ExtractError> {
         self.pkg
             .entries()
             .enumerate()
             .map(|(index, result)| {
+                check_cancelled(&self.progress)?;
                 let (_, entry) = result
                     .map_err(|source| ExtractError::ReadEntryFailed { num: index, source })?;
                 Ok(EntryWork {
@@ -270,58 +299,48 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
             .collect()
     }
 
-    fn plan(&self, options: &ExtractOptions, prefix: bool) -> Result<Plan<'a>, ExtractError> {
-        self.check_cancelled()?;
-        let selection = Selection::new(&options.paths)?;
-        self.progress.phase("Reading package entries");
-        let mut entries = self.entries(prefix)?;
-        if !options.metadata_only {
-            self.progress.phase("Reading filesystem");
+    fn plan(
+        &self,
+        scope: ExtractionScope,
+        paths: &[String],
+        prefix: bool,
+    ) -> Result<Plan<'a>, ExtractError> {
+        check_cancelled(&self.progress)?;
+        let mut selection = Selection::new(paths)?;
+        let mut entries = Vec::new();
+        if scope != ExtractionScope::Filesystem {
+            self.progress.phase("Reading package entries");
+            entries = self.entries(prefix)?;
         }
-        let mut filesystem = if options.metadata_only {
-            Filesystem {
-                dirs: vec![],
-                files: vec![],
-            }
-        } else {
-            read_filesystem(self.pkg)?
+        let mut filesystem = Filesystem {
+            dirs: vec![],
+            files: vec![],
         };
-        let known: Vec<_> = entries
-            .iter()
-            .filter_map(|e| e.path.as_ref())
-            .chain(filesystem.dirs.iter())
-            .chain(filesystem.files.iter().map(|f| &f.output_path))
-            .collect();
-        for selected in &selection.paths {
-            if !known.iter().any(|path| path.starts_with(selected)) {
-                return Err(ExtractError::PathNotFound {
-                    path: portable_path(selected),
-                });
-            }
+        if scope != ExtractionScope::Metadata {
+            self.progress.phase("Reading filesystem");
+            filesystem = self.filesystem()?;
         }
-        entries.retain(|entry| {
-            entry
-                .path
-                .as_ref()
-                .map(|p| selection.includes(p))
-                .unwrap_or(selection.paths.is_empty())
-        });
-        filesystem
-            .files
-            .retain(|file| selection.includes(&file.output_path));
-        filesystem.dirs.retain(|dir| {
-            selection.includes(dir)
-                || filesystem
-                    .files
-                    .iter()
-                    .any(|file| file.output_path.starts_with(dir))
-        });
+        if !paths.is_empty() {
+            entries = selection.filter(entries, |entry| entry.path.as_deref(), &self.progress)?;
+            filesystem.files = selection.filter(
+                filesystem.files,
+                |file| Some(&file.output_path),
+                &self.progress,
+            )?;
+            filesystem.dirs = selection.filter_dirs(
+                filesystem.dirs,
+                filesystem.files.iter().map(|f| f.output_path.as_path()),
+                &self.progress,
+            )?;
+            selection.require_found(paths)?;
+        }
         let mut destinations = HashSet::new();
         for path in entries
             .iter()
             .filter_map(|entry| entry.path.as_ref())
             .chain(filesystem.files.iter().map(|file| &file.output_path))
         {
+            check_cancelled(&self.progress)?;
             if !destinations.insert(portable_path(path).to_lowercase()) {
                 return Err(ExtractError::DuplicatePath {
                     path: portable_path(path),
@@ -334,20 +353,12 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
         })
     }
 
-    fn check_cancelled(&self) -> Result<(), ExtractError> {
-        if self.progress.is_cancelled() {
-            Err(ExtractError::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-
     fn run(
         &self,
         plan: Plan<'_>,
         output_path: Option<&Path>,
     ) -> Result<ExtractionReport, ExtractError> {
-        self.check_cancelled()?;
+        check_cancelled(&self.progress)?;
         let output = output_path.map(Output::new).transpose()?;
         let policy = ExistingFilePolicy::from_options(self.overwrite, self.resume);
         // Detect known conflicts before writing any files; publication also checks
@@ -359,11 +370,14 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
                 .filter_map(|entry| entry.path.as_ref())
                 .chain(plan.filesystem.files.iter().map(|work| &work.output_path))
             {
+                check_cancelled(&self.progress)?;
                 output.check_file(path, policy)?;
             }
             for dir in &plan.filesystem.dirs {
+                check_cancelled(&self.progress)?;
                 output.create_dir(dir)?;
             }
+            check_cancelled(&self.progress)?;
         }
         let mut report = ExtractionReport::default();
         let total_bytes = plan
@@ -381,7 +395,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
         });
         let mut extracted_entries = 0;
         for work in &plan.entries {
-            self.check_cancelled()?;
+            check_cancelled(&self.progress)?;
             let path_label = work
                 .path
                 .as_deref()
@@ -421,7 +435,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
                 }
                 let mut file = output.create_file(path, policy)?;
                 for chunk in data.chunks(1024 * 1024) {
-                    self.check_cancelled()?;
+                    check_cancelled(&self.progress)?;
                     file.write_all(chunk)
                         .map_err(|source| ExtractError::WriteFailed {
                             path: output.path.join(path),
@@ -429,7 +443,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
                         })?;
                     self.progress.bytes_processed(chunk.len() as u64);
                 }
-                self.check_cancelled()?;
+                check_cancelled(&self.progress)?;
                 file.commit(&self.progress)?;
             } else {
                 self.progress.bytes_processed(data.len() as u64);
@@ -451,7 +465,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
             .files
             .par_iter()
             .map(|work| {
-                self.check_cancelled()?;
+                check_cancelled(&self.progress)?;
                 self.progress.pfs_file(&work.output_path, work.file.len());
                 process_file(work, output.as_ref(), &self.progress, policy)
             })
@@ -467,6 +481,23 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
     fn skip(&self, report: &mut ExtractionReport, path: String, reason: String) {
         self.progress.entry_skipped(Path::new(&path), &reason);
         report.skipped.push(SkippedEntry { path, reason });
+    }
+}
+
+// Preserve the extractor's cancellation result through nested PFS read errors.
+fn pfs_error(error: ExtractError) -> ExtractError {
+    if snafu::ChainCompat::new(&error).any(|cause| cause.is::<orbis_pfs::Cancelled>()) {
+        ExtractError::Cancelled
+    } else {
+        error
+    }
+}
+
+fn check_cancelled(progress: &impl ExtractProgress) -> Result<(), ExtractError> {
+    if progress.is_cancelled() {
+        Err(ExtractError::Cancelled)
+    } else {
+        Ok(())
     }
 }
 
@@ -488,11 +519,14 @@ fn portable_path(path: &Path) -> String {
 }
 
 struct Selection {
-    paths: Vec<PathBuf>,
+    // Mark each requested root as its path or a descendant is encountered. A
+    // metadata directory can be implicit, and overlapping requests are valid.
+    roots: HashMap<PathBuf, bool>,
 }
+
 impl Selection {
     fn new(paths: &[String]) -> Result<Self, ExtractError> {
-        let mut normalized = Vec::new();
+        let mut roots = HashMap::new();
         for path in paths {
             let path = path.trim_end_matches('/');
             if path.is_empty() || !path.split('/').all(valid_name) {
@@ -500,13 +534,73 @@ impl Selection {
                     path: path.to_owned(),
                 });
             }
-            normalized.push(path.split('/').collect());
+            roots.insert(path.split('/').collect(), false);
         }
-        Ok(Self { paths: normalized })
+        Ok(Self { roots })
     }
 
-    fn includes(&self, path: &Path) -> bool {
-        self.paths.is_empty() || self.paths.iter().any(|selected| path.starts_with(selected))
+    fn matches(&mut self, path: &Path) -> bool {
+        let mut selected = false;
+        for ancestor in path.ancestors() {
+            if let Some(found) = self.roots.get_mut(ancestor) {
+                *found = true;
+                selected = true;
+            }
+        }
+        selected
+    }
+
+    fn filter<T>(
+        &mut self,
+        items: Vec<T>,
+        path: impl Fn(&T) -> Option<&Path>,
+        progress: &impl ExtractProgress,
+    ) -> Result<Vec<T>, ExtractError> {
+        let mut selected = Vec::new();
+        for item in items {
+            check_cancelled(progress)?;
+            if path(&item).is_some_and(|p| self.matches(p)) {
+                selected.push(item);
+            }
+        }
+        Ok(selected)
+    }
+
+    fn filter_dirs<'p>(
+        &mut self,
+        dirs: Vec<PathBuf>,
+        files: impl Iterator<Item = &'p Path>,
+        progress: &impl ExtractProgress,
+    ) -> Result<Vec<PathBuf>, ExtractError> {
+        let mut parents = HashSet::new();
+        for file in files {
+            check_cancelled(progress)?;
+            for dir in file.ancestors().skip(1) {
+                if !parents.insert(dir) {
+                    break;
+                }
+            }
+        }
+        let mut selected = Vec::new();
+        for dir in dirs {
+            check_cancelled(progress)?;
+            if self.matches(&dir) || parents.contains(dir.as_path()) {
+                selected.push(dir);
+            }
+        }
+        Ok(selected)
+    }
+
+    fn require_found(&self, paths: &[String]) -> Result<(), ExtractError> {
+        for path in paths {
+            let path = path.trim_end_matches('/');
+            if self.roots.get(Path::new(path)) != Some(&true) {
+                return Err(ExtractError::PathNotFound {
+                    path: path.to_owned(),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -518,12 +612,14 @@ fn process_file<P: ExtractProgress>(
 ) -> Result<u64, ExtractError> {
     let source: Box<dyn Image + '_> = if work.file.is_compressed() {
         Box::new(
-            orbis_pfs::pfsc::PfscImage::open(work.file.clone().into_image()).map_err(|source| {
-                ExtractError::DecompressFileFailed {
-                    path: work.pfs_path.clone(),
-                    source,
-                }
-            })?,
+            orbis_pfs::pfsc::PfscImage::open_with_cancel(work.file.clone().into_image(), || {
+                progress.is_cancelled()
+            })
+            .map_err(|source| ExtractError::DecompressFileFailed {
+                path: work.pfs_path.clone(),
+                source,
+            })
+            .map_err(pfs_error)?,
         )
     } else {
         Box::new(work.file.clone().into_image())
@@ -541,9 +637,7 @@ fn process_file<P: ExtractProgress>(
     let mut buffer = vec![0u8; 8 * 1024 * 1024];
     let mut offset = 0;
     loop {
-        if progress.is_cancelled() {
-            return Err(ExtractError::Cancelled);
-        }
+        check_cancelled(progress)?;
         let read = match source.read_at(offset, &mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
@@ -572,9 +666,7 @@ fn process_file<P: ExtractProgress>(
             actual: offset,
         });
     }
-    if progress.is_cancelled() {
-        return Err(ExtractError::Cancelled);
-    }
+    check_cancelled(progress)?;
     if let Some(dest) = dest {
         dest.commit(progress)?;
     }

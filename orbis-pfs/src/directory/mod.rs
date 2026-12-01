@@ -13,6 +13,9 @@ pub mod dirent;
 #[derive(Debug, snafu::Snafu)]
 #[non_exhaustive]
 pub enum OpenError {
+    #[snafu(context(false), display("{source}"))]
+    Cancelled { source: crate::Cancelled },
+
     #[snafu(display("inode #{inode} is not valid"))]
     InvalidInode { inode: usize },
 
@@ -152,6 +155,15 @@ impl<'a> Directory<'a> {
     ///
     /// Returns a collection of directory entries (files and subdirectories).
     pub fn open(&self) -> Result<DirEntries<'a>, OpenError> {
+        self.open_with_cancel(|| false)
+    }
+
+    /// Opens the directory with cancellation checks during indexing.
+    pub fn open_with_cancel(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<DirEntries<'a>, OpenError> {
+        crate::Cancelled::check(&cancelled)?;
         let blocks = self.pfs.block_map(self.inode);
         let block_size = self.pfs.block_size;
         let img = self.pfs.image();
@@ -161,6 +173,7 @@ impl<'a> Directory<'a> {
         let mut block_data = vec![0; block_size as usize];
 
         for &block_num in blocks {
+            crate::Cancelled::check(&cancelled)?;
             // Read block data via positional read.
             let offset = (block_num as u64) * (block_size as u64);
 
@@ -171,6 +184,7 @@ impl<'a> Directory<'a> {
             let mut next = block_data.as_slice();
 
             for num in 0_usize.. {
+                crate::Cancelled::check(&cancelled)?;
                 // Read dirent.
                 let dirent = match Dirent::read(&mut next) {
                     Ok(v) => v,

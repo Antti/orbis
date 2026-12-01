@@ -4,6 +4,7 @@ use crate::theme::{self, heading, muted};
 
 pub(super) struct ExportState {
     base: Option<GameTarget>,
+    pub(super) return_to_game: Option<GameTarget>,
     parent: Option<PathBuf>,
     name: String,
     resume: bool,
@@ -14,6 +15,7 @@ impl Default for ExportState {
     fn default() -> Self {
         Self {
             base: None,
+            return_to_game: None,
             parent: None,
             name: "merged-game".into(),
             resume: true,
@@ -122,7 +124,6 @@ impl OrbisApp {
 
     fn refresh_package(&mut self) {
         if let Some(info) = &self.package {
-            let path = info.path.clone();
             self.verification = None;
             self.update_target.discard_preview();
             self.refreshing_package = true;
@@ -130,7 +131,7 @@ impl OrbisApp {
                 .pending_passcode
                 .clone()
                 .or_else(|| self.passcode.clone());
-            self.start(Operation::Inspect(PackageSource::new(path, passcode)));
+            self.start(Operation::Inspect(info.source(passcode)));
         }
     }
 
@@ -274,7 +275,11 @@ impl OrbisApp {
         }
         ui.add_space(10.0);
         if ui.button("Back").clicked() {
+            let target = state.return_to_game.take();
             self.export = None;
+            if let Some(target) = target {
+                self.refresh_game(target);
+            }
         }
     }
 
@@ -338,6 +343,39 @@ mod tests {
     use super::*;
     use orbis_cli::{SilentProgress, install::ExportPreview};
     use std::fs;
+
+    #[test]
+    fn closing_an_update_pkg_from_export_returns_to_the_original_game_on_back() {
+        use crate::common;
+        let temp = tempfile::tempdir().unwrap();
+        let base = common::base_game(temp.path());
+        let mut app = OrbisApp::new(&egui::Context::default(), Some(base.clone()));
+        finish(&mut app);
+        let target = opened_game(&app).target.clone();
+        let path = temp.path().join("update.pkg");
+        fs::write(&path, common::update("01.12", "base.txt", b"PATCH")).unwrap();
+        app.open_package(path, UpdateBase::Game(target));
+        finish(&mut app);
+        let file = app.package.as_ref().unwrap().file_weak_ref();
+        click(&mut app, "Export game…");
+        app.export.as_mut().unwrap().name = "my-export".into();
+        click(&mut app, "Close PKG");
+        assert!(file.upgrade().is_none());
+        assert!(app.job.is_none());
+        assert_eq!(app.export.as_ref().unwrap().name, "my-export");
+
+        fs::write(
+            base.join("sce_sys/param.sfo"),
+            common::sfo("CUSA00000", "gd", "01.01"),
+        )
+        .unwrap();
+        click(&mut app, "Back");
+        finish(&mut app);
+        assert!(app.export.is_none());
+        let game = opened_game(&app);
+        assert_eq!(game.target.path(), base);
+        assert_eq!(game.status.as_ref().unwrap().base_version, "01.01");
+    }
 
     #[test]
     fn open_game_and_export_the_installed_separate_update() {
@@ -497,6 +535,7 @@ mod tests {
                 name: name.into(),
                 resume,
                 preview: Some(Box::new(preview)),
+                ..ExportState::default()
             };
             let Some(Operation::PreviewExport {
                 base: selected,

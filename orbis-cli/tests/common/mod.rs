@@ -78,6 +78,21 @@ pub fn pfs(name: &str, contents: &[u8], compressed: bool) -> Vec<u8> {
     b
 }
 
+#[allow(dead_code)]
+pub fn pkg_with_sce_sys_file(name: &str, contents: &[u8]) -> Vec<u8> {
+    let mut image = pfs(name, contents, false);
+    // Insert a directory between uroot and the fixture's file.
+    image.resize(6 * BS, 0);
+    le64(&mut image, 0x28, 6);
+    le64(&mut image, 0x30, 4);
+    let dir_inode = BS + 3 * 168;
+    image.copy_within(BS + 168..BS + 2 * 168, dir_inode);
+    le32(&mut image, dir_inode + 100, 5);
+    dirent(&mut image[2 * BS..], 3, 3, "uroot");
+    dirent(&mut image[5 * BS..], 1, 3, "sce_sys");
+    pkg(image)
+}
+
 pub fn pkg(inner: Vec<u8>) -> Vec<u8> {
     let outer = pfs("pfs_image.dat", &inner, false);
     let mut b = vec![0; 0x2000 + outer.len()];
