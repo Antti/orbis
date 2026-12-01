@@ -1,22 +1,45 @@
-//! Explorer reads virtual file descriptors first, then asks for a stream by index.
+//! Explorer requests package contents by index from a virtual-file data object.
 use super::Item;
 use crate::operations::{Operation, Outcome, PackageContents, Result};
 use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
-    ffi::c_void,
-    os::windows::ffi::OsStrExt,
-    path::PathBuf,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     time::Duration,
 };
+use virtual_file_transfer::{
+    CancellationToken, FactorySource, SourceReader, TransferRequest, VirtualFile,
+};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, POINT, WPARAM},
+    Graphics::Gdi::ScreenToClient,
+    System::{
+        Com::IDataObject,
+        Ole::{DROPEFFECT_COPY, OleInitialize, OleUninitialize},
+    },
+    UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+        Shell::{IDataObjectAsyncCapability, SHDoDragDrop},
+        WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, PostMessageW, SM_SWAPBUTTON, WM_LBUTTONUP,
+        },
+    },
+};
+use windows::core::Interface;
 
-#[derive(Debug)]
+mod directories;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug)]
 pub(super) struct Entry {
-    name: String,
+    name: Arc<str>,
     bytes: Option<u64>,
 }
 
@@ -28,7 +51,7 @@ pub(super) fn entries(
     let row = &contents.items[index];
     let start = row.path.rfind('/').map_or(0, |i| i + 1);
     let entry = |row: &crate::operations::ContentPath| Entry {
-        name: row.path[start..].replace('/', "\\"),
+        name: row.path[start..].replace('/', "\\").into(),
         bytes: row.bytes,
     };
     let mut entries = vec![entry(row)];
@@ -52,17 +75,26 @@ pub(super) fn entries(
 
 type Request = Sender<bool>;
 
-#[derive(Debug)]
 pub struct Transfer {
     item: Item,
     stage: Arc<tempfile::TempDir>,
     requests: Receiver<Request>,
+    cancel: CancellationToken,
+}
+
+impl std::fmt::Debug for Transfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transfer")
+            .field("item", &self.item)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Transfer {
     pub fn run(self, progress: &impl ExtractProgress) -> Result<Outcome> {
         loop {
             if progress.is_cancelled() {
+                self.cancel.cancel();
                 return Err(ExtractError::Cancelled.into());
             }
             match self.requests.recv_timeout(Duration::from_millis(100)) {
@@ -70,8 +102,9 @@ impl Transfer {
                     let result = self.item.extract(self.stage.path(), progress);
                     let _ = reply.send(result.is_ok());
                     result?;
-                    return Ok(Outcome::DragDismissed);
+                    progress.phase("Copying to File Explorer");
                 }
+                // Explorer releases the data object and its readers after copying.
                 Err(RecvTimeoutError::Disconnected) => return Ok(Outcome::DragDismissed),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -79,251 +112,155 @@ impl Transfer {
     }
 }
 
-// The COM data object retains this offer. Each returned stream also keeps the
-// data object alive until Explorer releases its storage medium.
-struct Offer {
+struct Staging {
+    directory: Arc<tempfile::TempDir>,
+    parent: PathBuf,
     request: Sender<Request>,
     prepared: OnceLock<bool>,
-    _stage: Arc<tempfile::TempDir>,
-    entries: Vec<Descriptor>,
 }
 
-struct Descriptor {
-    name: Vec<u16>,
-    staged_path: Vec<u16>,
-    bytes: Option<u64>,
-}
-
-fn prepare_offer(mut item: Item) -> Result<(Box<Offer>, Transfer)> {
-    let stage = Arc::new(tempfile::Builder::new().prefix("orbis-drag-").tempdir()?);
-    let parent = std::path::Path::new(&item.path)
-        .parent()
-        .unwrap_or(std::path::Path::new(""));
-    let root = stage.path().join(parent);
-    let mut descriptors = Vec::with_capacity(item.entries.len());
-    for e in std::mem::take(&mut item.entries) {
-        let name: Vec<_> = e.name.encode_utf16().chain([0]).collect();
-        if name.len() > 260 {
-            return Err(format!(
-                "This path exceeds File Explorer’s 259-character virtual file limit: {}",
-                e.name
-            )
-            .into());
+impl Staging {
+    fn open(self: &Arc<Self>, entry: &Entry) -> io::Result<SourceReader> {
+        if entry.bytes.is_none() {
+            return Ok(SourceReader::seekable(io::Cursor::new([])));
         }
-        descriptors.push(Descriptor {
-            name,
-            bytes: e.bytes,
-            staged_path: root
-                .join(PathBuf::from(e.name))
-                .as_os_str()
-                .encode_wide()
-                .chain([0])
-                .collect(),
+        let prepared = self.prepared.get_or_init(|| {
+            let (reply, result) = mpsc::channel();
+            self.request.send(reply).is_ok() && result.recv() == Ok(true)
         });
+        if !prepared {
+            return Err(io::Error::other("Could not extract the dragged item"));
+        }
+        let file = File::open(
+            self.directory
+                .path()
+                .join(&self.parent)
+                .join(entry.name.as_ref()),
+        )?;
+        Ok(SourceReader::seekable(StagedFile {
+            file,
+            _staging: self.clone(),
+        }))
     }
+}
+
+// The receiver may keep the IStream after releasing its IDataObject. Drop the
+// file handle before releasing the temporary directory and the worker.
+struct StagedFile {
+    file: File,
+    _staging: Arc<Staging>,
+}
+
+impl Read for StagedFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buffer)
+    }
+}
+
+impl Seek for StagedFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+fn prepare_offer(mut item: Item) -> Result<(IDataObject, Transfer)> {
+    let directory = Arc::new(tempfile::Builder::new().prefix("orbis-drag-").tempdir()?);
     let (request, requests) = mpsc::channel();
-    let offer = Box::new(Offer {
+    let staging = Arc::new(Staging {
+        directory: directory.clone(),
+        parent: Path::new(&item.path)
+            .parent()
+            .unwrap_or(Path::new(""))
+            .to_owned(),
         request,
         prepared: OnceLock::new(),
-        _stage: stage.clone(),
-        entries: descriptors,
     });
+    let entries = std::mem::take(&mut item.entries);
+    let mut files = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let source = staging.clone();
+        let entry = entry.clone();
+        let bytes = entry.bytes;
+        // The crate models files only and rejects an entry which is also a
+        // parent. Its stream slots are private. The Shell table supplies the
+        // package-relative names and directory attributes for these exact indices.
+        let file = VirtualFile::new(
+            &index.to_string(),
+            Box::new(FactorySource::new(move || source.open(&entry))),
+        )?;
+        files.push(match bytes {
+            Some(size) => file.with_size(size),
+            None => file,
+        });
+    }
+    let request = TransferRequest::new(files);
+    let cancel = request.cancellation_token();
+    let streams = virtual_file_transfer::windows::create_data_object(request)?;
+    let offer = directories::with_names_and_attributes(&streams, &entries)?;
     Ok((
         offer,
         Transfer {
             item,
-            stage,
+            stage: directory,
             requests,
+            cancel,
         },
     ))
+}
+
+struct OleApartment;
+impl OleApartment {
+    fn enter() -> windows::core::Result<Self> {
+        unsafe {
+            OleInitialize(None)?;
+        }
+        Ok(Self)
+    }
+}
+impl Drop for OleApartment {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() }
+    }
 }
 
 pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -> Result<()> {
     let RawWindowHandle::Win32(window) = frame.window_handle()?.as_raw() else {
         return Err("File Explorer dragging requires a Windows window.".into());
     };
+    let hwnd = HWND(window.hwnd.get() as *mut _);
+    let _ole = OleApartment::enter()?;
     let (offer, transfer) = prepare_offer(item)?;
-    let count = i32::try_from(offer.entries.len())?;
-    start(Operation::DragOut(transfer));
-    // The OLE modal loop runs on the window thread. Its data object takes ownership
-    // of the offer even on failure and can serve asynchronous drops after this call.
-    let hr = unsafe { orbis_explorer_drag(window.hwnd.get(), Box::into_raw(offer).cast(), count) };
-    if hr < 0 {
-        return Err(format!("File Explorer drag failed (HRESULT {:#010x}).", hr as u32).into());
-    }
-    Ok(())
-}
-
-unsafe extern "C" {
-    fn orbis_explorer_drag(window: isize, offer: *mut c_void, count: i32) -> i32;
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn orbis_descriptor(
-    offer: &Offer,
-    index: i32,
-    size: &mut u64,
-    directory: &mut bool,
-) -> *const u16 {
-    let entry = &offer.entries[index as usize];
-    *directory = entry.bytes.is_none();
-    *size = entry.bytes.unwrap_or(0);
-    entry.name.as_ptr()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn orbis_stream_path(offer: &Offer, index: i32) -> *const u16 {
-    let prepared = offer.prepared.get_or_init(|| {
-        let (reply, result) = mpsc::channel();
-        offer.request.send(reply).is_ok() && result.recv() == Ok(true)
-    });
-    if *prepared {
-        offer.entries[index as usize].staged_path.as_ptr()
+    let button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 {
+        VK_LBUTTON
     } else {
-        std::ptr::null()
+        VK_RBUTTON
+    };
+    let held = || unsafe { GetAsyncKeyState(button.0.into()) < 0 };
+    if !held() {
+        return Ok(());
     }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn orbis_release_offer(offer: *mut Offer) {
-    drop(unsafe { Box::from_raw(offer) });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{common, operations};
-    use orbis_cli::SilentProgress;
-    use std::fs;
-
-    // Exercise the public Shell formats, including the lifetime of data returned
-    // to a receiver that drops its IDataObject and retains the storage medium.
-    fn receive_folder(item: Item, contains_game_file: bool) {
-        use windows::{
-            Win32::{
-                System::{
-                    Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL, TYMED_ISTREAM},
-                    DataExchange::RegisterClipboardFormatW,
-                    Memory::{GlobalLock, GlobalUnlock},
-                    Ole::{OleInitialize, OleUninitialize, ReleaseStgMedium},
-                },
-                UI::Shell::{CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FILEGROUPDESCRIPTORW},
-            },
-            core::Interface,
-        };
-        unsafe extern "C" {
-            fn orbis_create_explorer_offer(offer: *mut c_void, count: i32) -> *mut c_void;
+    let capability = offer.cast::<IDataObjectAsyncCapability>()?;
+    unsafe {
+        capability.SetAsyncMode(true)?;
+    }
+    start(Operation::DragOut(transfer));
+    let result = unsafe { SHDoDragDrop(Some(hwnd), &offer, None, DROPEFFECT_COPY) };
+    if !unsafe { capability.InOperation()? }.as_bool() {
+        unsafe {
+            capability.SetAsyncMode(false)?;
         }
-        let (offer, transfer) = prepare_offer(item).unwrap();
-        let count = offer.entries.len() as i32;
-        let index = offer
-            .entries
-            .iter()
-            .position(|d| {
-                d.name
-                    == "sce_sys\\param.sfo"
-                        .encode_utf16()
-                        .chain([0])
-                        .collect::<Vec<_>>()
-            })
-            .unwrap() as i32;
-        let path = transfer.stage.path().to_owned();
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(move || transfer.run(&SilentProgress).unwrap());
-            unsafe {
-                OleInitialize(None).unwrap();
-                let object = orbis_create_explorer_offer(Box::into_raw(offer).cast(), count);
-                assert!(!object.is_null());
-                let object = IDataObject::from_raw(object);
-                let descriptor = FORMATETC {
-                    cfFormat: RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) as u16,
-                    dwAspect: DVASPECT_CONTENT.0,
-                    lindex: -1,
-                    tymed: TYMED_HGLOBAL.0 as u32,
-                    ..Default::default()
-                };
-                let mut group = object.GetData(&descriptor).unwrap();
-                let memory = group.u.hGlobal;
-                let header = GlobalLock(memory).cast::<FILEGROUPDESCRIPTORW>();
-                assert!(!header.is_null());
-                let items = (*header).cItems;
-                assert_eq!(items, count as u32);
-                let folder = (*header).fgd[0];
-                assert_eq!(folder.dwFileAttributes & 0x10, 0x10);
-                let name = folder.cFileName;
-                assert_eq!(String::from_utf16(&name[..7]).unwrap(), "sce_sys");
-                let _ = GlobalUnlock(memory);
-                ReleaseStgMedium(&mut group);
-                assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
-
-                let contents = FORMATETC {
-                    cfFormat: RegisterClipboardFormatW(CFSTR_FILECONTENTS) as u16,
-                    lindex: index,
-                    tymed: TYMED_ISTREAM.0 as u32,
-                    ..descriptor
-                };
-                let mut medium = object.GetData(&contents).unwrap();
-                drop(object);
-                worker.join().unwrap();
-                let game_file = path.join("sce_sys/payload.txt");
-                assert_eq!(game_file.exists(), contains_game_file);
-                if contains_game_file {
-                    assert_eq!(fs::read(game_file).unwrap(), b"game");
-                }
-                let mut bytes = [0_u8; 3];
-                let mut read = 0;
-                medium
-                    .u
-                    .pstm
-                    .as_ref()
-                    .unwrap()
-                    .Read(bytes.as_mut_ptr().cast(), 3, Some(&mut read))
-                    .ok()
-                    .unwrap();
-                assert_eq!(read, 3);
-                assert_eq!(&bytes, b"NEW");
-                ReleaseStgMedium(&mut medium);
-                assert!(!path.exists());
-                OleUninitialize();
+    }
+    // OLE consumes the mouse-up in its modal loop. Let winit release its
+    // capture as well, so the next click begins a fresh gesture.
+    if !held() {
+        let mut p = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut p).is_ok() && ScreenToClient(hwnd, &mut p).as_bool() {
+                let xy = u32::from(p.x as u16) | (u32::from(p.y as u16) << 16);
+                let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(xy as isize));
             }
-        });
-    }
-
-    #[test]
-    fn folder_descriptors_and_streams_use_the_same_source_and_names() {
-        let temp = tempfile::tempdir().unwrap();
-        let pkg = temp.path().join("test.pkg");
-        fs::write(&pkg, common::pkg_with_sce_sys_file("payload.txt", b"game")).unwrap();
-        let Outcome::Inspected(info) =
-            operations::run(Operation::OpenPackage(pkg), &SilentProgress).unwrap()
-        else {
-            panic!()
-        };
-        let Outcome::Contents(contents) =
-            operations::run(Operation::Browse(info.source(None)), &SilentProgress).unwrap()
-        else {
-            panic!()
-        };
-        let index = contents
-            .items
-            .iter()
-            .position(|r| r.path == "sce_sys")
-            .unwrap();
-        for (scope, game) in [
-            (ExtractionScope::Metadata, false),
-            (ExtractionScope::All, true),
-        ] {
-            let item = Item::from_row(&contents, index, scope);
-            assert_eq!(item.entries[0].name, "sce_sys");
-            assert!(item.entries[0].bytes.is_none());
-            assert!(item.entries.iter().any(|r| r.name == "sce_sys\\param.sfo"));
-            assert_eq!(
-                item.entries
-                    .iter()
-                    .any(|r| r.name == "sce_sys\\payload.txt"),
-                game
-            );
-            receive_folder(item, game);
         }
     }
+    result?;
+    Ok(())
 }
