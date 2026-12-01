@@ -481,7 +481,7 @@ impl eframe::App for OrbisApp {
                     button: egui::PointerButton::Primary,
                     pos,
                     pressed: false,
-                    modifiers: input.modifiers,
+                    modifiers: egui::Modifiers::NONE,
                 },
             );
         }
