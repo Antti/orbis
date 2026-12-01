@@ -282,7 +282,7 @@ impl OrbisApp {
                     self.update_target = UpdateTargetState::Unchecked;
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Ok(Outcome::DragDismissed) => {}
             Ok(Outcome::Contents(listing)) => {
                 self.contents = Some(contents::ContentsBrowser::new(listing));
