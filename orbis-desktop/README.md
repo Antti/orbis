@@ -39,14 +39,15 @@ flagged before extraction. macOS installer `.pkg` files cannot be read by Orbis.
   PKG…** to inspect the new file before browsing it.
 
   Drag a file or folder by its name into Finder, File Explorer, or a Linux file
-  manager on Wayland or X11. The drop
-  creates that item directly in the destination, including its contents if it
-  is a folder. Dragging uses one row at a time. Use **Extract selected…** for
+  manager on Wayland or X11. Orbis extracts that item directly into the
+  destination. A folder includes all its descendants. Dragging uses one row at a time. Use **Extract selected…** for
   multiple checked paths or to keep their package-relative paths. On Windows,
   Orbis uses temporary space for the dragged item while Explorer copies it.
   Linux file managers receive a local file URI. Orbis keeps that copy in
   `$XDG_CACHE_HOME/orbis/drag` (normally `~/.cache/orbis/drag`) and removes
   copies older than seven days on the next drag.
+
+  <img src="../assets/screenshots/drag-to-file-manager.png" width="880" alt="Orbis shows the fonts folder and its font file. Thunar shows the folder and file extracted in two consecutive drops.">
 
   Use **Close PKG** when you finish with the package. This releases the file
   so you can eject its drive, including while an extracted game folder is open.
