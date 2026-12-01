@@ -2088,3 +2088,31 @@ fn separate_rollback_confirms_the_versions_and_refreshes_the_game_folder() {
         }
     }
 }
+
+#[test]
+fn native_drag_ends_before_the_next_gesture_even_when_the_receiver_got_the_release() {
+    let ctx = egui::Context::default();
+    let mut app = OrbisApp::new(&ctx, None);
+    let pos = egui::pos2(20.0, 30.0);
+    app.native_drag_position = Some(pos);
+    let mut input = egui::RawInput {
+        events: vec![egui::Event::PointerButton {
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            pos,
+            modifiers: Default::default(),
+        }],
+        ..Default::default()
+    };
+    app.raw_input_hook(&ctx, &mut input);
+    assert!(matches!(
+        input.events.as_slice(),
+        [
+            egui::Event::PointerButton { pressed: false, .. },
+            egui::Event::PointerButton { pressed: true, .. },
+        ]
+    ));
+    let mut next = egui::RawInput::default();
+    app.raw_input_hook(&ctx, &mut next);
+    assert!(next.events.is_empty());
+}

@@ -107,6 +107,7 @@ pub struct OrbisApp {
     export: Option<tools::ExportState>,
     close_prompt: bool,
     close_after_job: bool,
+    native_drag_position: Option<egui::Pos2>,
 }
 
 impl OrbisApp {
@@ -470,6 +471,22 @@ impl OrbisApp {
 }
 
 impl eframe::App for OrbisApp {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(pos) = self.native_drag_position.take() {
+            // The native session owns the rest of the gesture. Its mouse-up can
+            // go to the file manager, so end egui's drag before the next input.
+            input.events.insert(
+                0,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pos,
+                    pressed: false,
+                    modifiers: input.modifiers,
+                },
+            );
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
         if self.job.is_some() {
