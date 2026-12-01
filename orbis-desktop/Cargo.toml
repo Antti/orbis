@@ -32,6 +32,9 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 [target.'cfg(target_os = "linux")'.dependencies]
 tempfile = "3"
 percent-encoding = "2"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 tempfile = "3"
