@@ -6,15 +6,12 @@ use windows::{
     Win32::{
         Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
         System::{
-            Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL},
+            Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL},
             DataExchange::RegisterClipboardFormatW,
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
             Ole::ReleaseStgMedium,
         },
-        UI::Shell::{
-            CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_PROGRESSUI, FILEDESCRIPTORW,
-            SHCreateDataObject,
-        },
+        UI::Shell::{CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_PROGRESSUI, FILEDESCRIPTORW},
     },
     core::Error,
 };
@@ -73,12 +70,8 @@ impl Medium {
     }
 }
 
-pub(super) fn with_names_and_attributes(
-    streams: &IDataObject,
-    entries: &[Entry],
-) -> Result<IDataObject> {
-    let format = descriptor_format()?;
-    let mut group = Medium(unsafe { streams.GetData(&format)? });
+pub(super) fn name_descriptors(medium: STGMEDIUM, entries: &[Entry]) -> Result<STGMEDIUM> {
+    let mut group = Medium(medium);
     group.with_descriptors(|rows| {
         if rows.len() != entries.len() {
             return Err("Mismatched stream and descriptor counts".into());
@@ -105,10 +98,6 @@ pub(super) fn with_names_and_attributes(
         }
         Ok(())
     })?;
-    let offer: IDataObject = unsafe { SHCreateDataObject(None, None, streams)? };
-    unsafe {
-        offer.SetData(&format, &group.0, true)?;
-    }
-    std::mem::forget(group); // SetData took ownership of the HGLOBAL.
-    Ok(offer)
+    // Transfer the allocated HGLOBAL to the receiver, which calls ReleaseStgMedium.
+    Ok(std::mem::take(&mut group.0))
 }

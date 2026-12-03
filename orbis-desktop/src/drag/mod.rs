@@ -20,6 +20,8 @@ pub const HINT: &str = "Drag to your file manager to extract";
 #[cfg(windows)]
 mod explorer;
 #[cfg(windows)]
+pub(crate) use explorer::InvalidDragNames;
+#[cfg(windows)]
 pub use explorer::{Transfer, begin};
 
 #[cfg(target_os = "macos")]
@@ -35,11 +37,15 @@ pub struct Item {
     pub directory: bool,
     pub scope: ExtractionScope,
     #[cfg(windows)]
-    entries: Vec<explorer::Entry>,
+    selection: explorer::Selection,
 }
 
 impl Item {
-    pub fn from_row(contents: &PackageContents, index: usize, view: ExtractionScope) -> Self {
+    pub fn from_row(
+        contents: &std::sync::Arc<PackageContents>,
+        index: usize,
+        view: ExtractionScope,
+    ) -> Self {
         let row = &contents.items[index];
         let scope = if view == ExtractionScope::All {
             row.scope
@@ -53,7 +59,11 @@ impl Item {
             #[cfg(target_os = "macos")]
             directory: row.bytes.is_none(),
             #[cfg(windows)]
-            entries: explorer::entries(contents, index, scope),
+            selection: explorer::Selection {
+                contents: contents.clone(),
+                index,
+                scope,
+            },
         }
     }
 

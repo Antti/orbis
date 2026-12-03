@@ -2557,6 +2557,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "windows",
+ "windows-core",
  "zeroize",
 ]
 

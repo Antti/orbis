@@ -4,7 +4,7 @@ use crate::{
     theme,
 };
 use orbis_cli::ExtractionScope;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) enum BrowserAction {
     Stay,
@@ -14,7 +14,7 @@ pub(super) enum BrowserAction {
 }
 
 pub(super) struct ContentsBrowser {
-    contents: PackageContents,
+    contents: Arc<PackageContents>,
     query: String,
     scope: ExtractionScope,
     matches: Vec<usize>,
@@ -27,7 +27,7 @@ impl ContentsBrowser {
         Self {
             scope: ExtractionScope::All,
             matches: (0..contents.items.len()).collect(),
-            contents,
+            contents: Arc::new(contents),
             query: String::new(),
             selected: BTreeSet::new(),
         }

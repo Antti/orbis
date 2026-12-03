@@ -1,7 +1,7 @@
 //! Explorer requests package contents by index from a virtual-file data object.
 use super::Item;
-use crate::operations::{Operation, Outcome, PackageContents, Result};
-use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope};
+use crate::operations::{Operation, Outcome, Result};
+use orbis_cli::{ExtractError, ExtractProgress};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     fs::File,
@@ -13,9 +13,7 @@ use std::{
     },
     time::Duration,
 };
-use virtual_file_transfer::{
-    CancellationToken, FactorySource, SourceReader, TransferRequest, VirtualFile,
-};
+use virtual_file_transfer::{CancellationToken, SourceReader};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, WPARAM},
     Graphics::Gdi::ScreenToClient,
@@ -33,7 +31,11 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
+mod data_object;
 mod directories;
+mod selection;
+pub(crate) use selection::InvalidDragNames;
+pub(super) use selection::Selection;
 #[cfg(test)]
 mod tests;
 
@@ -43,43 +45,13 @@ pub(super) struct Entry {
     bytes: Option<u64>,
 }
 
-pub(super) fn entries(
-    contents: &PackageContents,
-    index: usize,
-    scope: ExtractionScope,
-) -> Vec<Entry> {
-    let row = &contents.items[index];
-    let start = row.path.rfind('/').map_or(0, |i| i + 1);
-    let entry = |row: &crate::operations::ContentPath| Entry {
-        name: row.path[start..].replace('/', "\\").into(),
-        bytes: row.bytes,
-    };
-    let mut entries = vec![entry(row)];
-    if row.bytes.is_none() {
-        let prefix = format!("{}/", row.path);
-        let first = contents.items.partition_point(|r| r.path < prefix);
-        entries.extend(
-            contents.items[first..]
-                .iter()
-                .take_while(|r| r.path.starts_with(&prefix))
-                .filter(|r| {
-                    scope == ExtractionScope::All
-                        || r.scope == ExtractionScope::All
-                        || r.scope == scope
-                })
-                .map(entry),
-        );
-    }
-    entries
-}
-
 type Request = Sender<bool>;
 
 pub struct Transfer {
     item: Item,
     stage: Arc<tempfile::TempDir>,
     requests: Receiver<Request>,
-    cancel: CancellationToken,
+    cancel: Arc<OnceLock<CancellationToken>>,
 }
 
 impl std::fmt::Debug for Transfer {
@@ -94,7 +66,9 @@ impl Transfer {
     pub fn run(self, progress: &impl ExtractProgress) -> Result<Outcome> {
         loop {
             if progress.is_cancelled() {
-                self.cancel.cancel();
+                if let Some(token) = self.cancel.get() {
+                    token.cancel();
+                }
                 return Err(ExtractError::Cancelled.into());
             }
             match self.requests.recv_timeout(Duration::from_millis(100)) {
@@ -163,7 +137,8 @@ impl Seek for StagedFile {
     }
 }
 
-fn prepare_offer(mut item: Item) -> Result<(IDataObject, Transfer)> {
+fn prepare_offer(item: Item) -> Result<(IDataObject, Transfer)> {
+    item.selection.validate()?;
     let directory = Arc::new(tempfile::Builder::new().prefix("orbis-drag-").tempdir()?);
     let (request, requests) = mpsc::channel();
     let staging = Arc::new(Staging {
@@ -175,28 +150,8 @@ fn prepare_offer(mut item: Item) -> Result<(IDataObject, Transfer)> {
         request,
         prepared: OnceLock::new(),
     });
-    let entries = std::mem::take(&mut item.entries);
-    let mut files = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        let source = staging.clone();
-        let entry = entry.clone();
-        let bytes = entry.bytes;
-        // The crate models files only and rejects an entry which is also a
-        // parent. Its stream slots are private. The Shell table supplies the
-        // package-relative names and directory attributes for these exact indices.
-        let file = VirtualFile::new(
-            &index.to_string(),
-            Box::new(FactorySource::new(move || source.open(&entry))),
-        )?;
-        files.push(match bytes {
-            Some(size) => file.with_size(size),
-            None => file,
-        });
-    }
-    let request = TransferRequest::new(files);
-    let cancel = request.cancellation_token();
-    let streams = virtual_file_transfer::windows::create_data_object(request)?;
-    let offer = directories::with_names_and_attributes(&streams, &entries)?;
+    let cancel = Arc::new(OnceLock::new());
+    let offer = data_object::offer(item.selection.clone(), staging, cancel.clone())?;
     Ok((
         offer,
         Transfer {
@@ -229,15 +184,17 @@ pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -
     };
     let hwnd = HWND(window.hwnd.get() as *mut _);
     let _ole = OleApartment::enter()?;
-    let (offer, transfer) = prepare_offer(item)?;
     let button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 {
         VK_LBUTTON
     } else {
         VK_RBUTTON
     };
     let held = || unsafe { GetAsyncKeyState(button.0.into()) < 0 };
+    let (offer, transfer) = prepare_offer(item)?;
     if !held() {
-        return Ok(());
+        return Err(
+            "The mouse button was released before the drag started. Drag the item again.".into(),
+        );
     }
     let capability = offer.cast::<IDataObjectAsyncCapability>()?;
     unsafe {
