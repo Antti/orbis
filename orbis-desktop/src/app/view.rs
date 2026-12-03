@@ -90,13 +90,27 @@ impl OrbisApp {
                         egui::ScrollArea::vertical().show(ui, |ui| self.result_details(ui));
                         return;
                     }
-                    let back = ui
+                    let action = ui
                         .add_enabled_ui(self.job.is_none() && !self.close_after_job, |ui| {
                             browser.show(ui)
                         })
                         .inner;
-                    if back {
-                        self.contents = None;
+                    match action {
+                        contents::BrowserAction::Stay => {}
+                        contents::BrowserAction::Back => self.contents = None,
+                        #[cfg(target_os = "macos")]
+                        contents::BrowserAction::Drag(item) => {
+                            match crate::drag::begin(frame, item) {
+                                Ok(operation) => {
+                                    self.native_drag_position =
+                                        ui.input(|i| i.pointer.interact_pos());
+                                    self.start(operation);
+                                }
+                                Err(error) => {
+                                    self.local_error("Could not start drag", error.to_string())
+                                }
+                            }
+                        }
                     }
                     return;
                 }

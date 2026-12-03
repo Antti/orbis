@@ -6,6 +6,13 @@ use crate::{
 use orbis_cli::ExtractionScope;
 use std::collections::BTreeSet;
 
+pub(super) enum BrowserAction {
+    Stay,
+    Back,
+    #[cfg(target_os = "macos")]
+    Drag(crate::drag::Item),
+}
+
 pub(super) struct ContentsBrowser {
     contents: PackageContents,
     query: String,
@@ -83,7 +90,7 @@ impl ContentsBrowser {
             .extract_selected(self.scope, &self.selected, output?)
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) -> BrowserAction {
         let back = ui
             .horizontal(|ui| {
                 ui.label(theme::heading("Package contents", 21.0));
@@ -94,7 +101,7 @@ impl ContentsBrowser {
             })
             .inner;
         if back {
-            return true;
+            return BrowserAction::Back;
         }
         super::view::path_label(ui, self.contents.package.path(), "");
         if let Some(unavailable) = &self.contents.unavailable {
@@ -153,13 +160,15 @@ impl ContentsBrowser {
             } else {
                 "No matching paths."
             });
-            return false;
+            return BrowserAction::Stay;
         }
         let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
         if changed {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         let height = ui.spacing().interact_size.y;
+        #[cfg(target_os = "macos")]
+        let mut dragged = None;
         scroll.show_rows(ui, height, self.matches.len(), |ui, range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for row in range {
@@ -190,13 +199,33 @@ impl ContentsBrowser {
                                 egui::vec2(width, height),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.add_enabled(
-                                        !inherited && !needs_layer,
-                                        egui::Checkbox::new(&mut checked, label),
-                                    )
-                                    .on_hover_text(&item.path)
-                                    .on_disabled_hover_text(if needs_layer { "Choose Package metadata or Game filesystem to extract this path" } else { "Included with the selected folder" })
-                                    .changed()
+                                    let response = ui
+                                        .add_enabled(
+                                            !inherited && !needs_layer,
+                                            egui::Checkbox::new(&mut checked, label),
+                                        )
+                                        .on_disabled_hover_text(if needs_layer {
+                                            "Choose Package metadata or Game filesystem to extract this path"
+                                        } else {
+                                            "Included with the selected folder"
+                                        });
+                                    #[cfg(target_os = "macos")]
+                                    if ui.is_enabled() && !needs_layer {
+                                        let drag = if inherited {
+                                            // A checked parent disables this checkbox, but its child can still be dragged.
+                                            ui.interact(response.rect, response.id.with("drag"), egui::Sense::click_and_drag())
+                                        } else {
+                                            response.interact(egui::Sense::drag())
+                                        };
+                                        let drag = drag.on_hover_text(format!("{}\nDrag to Finder to extract", item.path))
+                                            .on_hover_cursor(egui::CursorIcon::Grab);
+                                        if drag.drag_started_by(egui::PointerButton::Primary) {
+                                            dragged = Some(index);
+                                        }
+                                    }
+                                    #[cfg(not(target_os = "macos"))]
+                                    let response = response.on_hover_text(&item.path);
+                                    response.changed()
                                 },
                             )
                             .inner;
@@ -216,7 +245,21 @@ impl ContentsBrowser {
                 }
             }
         });
-        false
+        #[cfg(target_os = "macos")]
+        if let Some(index) = dragged {
+            let item = &self.contents.items[index];
+            return BrowserAction::Drag(crate::drag::Item {
+                package: self.contents.package.clone(),
+                path: item.path.clone(),
+                directory: item.bytes.is_none(),
+                scope: if self.scope == ExtractionScope::All {
+                    item.scope
+                } else {
+                    self.scope
+                },
+            });
+        }
+        BrowserAction::Stay
     }
 }
 
@@ -249,6 +292,80 @@ mod tests {
         finish(&mut app);
         assert!(app.contents.is_some());
         app
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dragging_a_row_exports_that_path_without_toggling_the_checkbox() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        fs::write(&path, features::signed_pkg()).unwrap();
+        let mut app = open_browser(&path);
+        let browser = app.contents.as_mut().unwrap();
+        let item = drag_row(browser, "hello.txt");
+        assert_eq!(item.path, "hello.txt");
+        assert_eq!(item.scope, ExtractionScope::Filesystem);
+        assert!(browser.selected.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dragging_a_child_preserves_the_checked_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        fs::write(&path, features::signed_pkg()).unwrap();
+        let mut app = open_browser(&path);
+        click(&mut app, "sce_sys/");
+        let browser = app.contents.as_mut().unwrap();
+        let item = drag_row(browser, "sce_sys/param.sfo");
+        assert_eq!(item.path, "sce_sys/param.sfo");
+        assert_eq!(item.scope, ExtractionScope::Metadata);
+        assert_eq!(browser.selected, BTreeSet::from(["sce_sys".to_owned()]));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn drag_row(browser: &mut ContentsBrowser, name: &str) -> crate::drag::Item {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut render = |events| {
+            let mut action = BrowserAction::Stay;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = browser.show(ui);
+                },
+            );
+            output.textures_delta.clear();
+            (action, output.platform_output.accesskit_update.unwrap())
+        };
+        let (_, tree) = render(vec![]);
+        let rect = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let pos = egui::pos2((rect.x0 + 8.0) as f32, ((rect.y0 + rect.y1) / 2.0) as f32);
+        let (pressed, _) = render(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ]);
+        assert!(matches!(pressed, BrowserAction::Stay));
+        let (drag, _) = render(vec![egui::Event::PointerMoved(pos + egui::vec2(20.0, 0.0))]);
+        let BrowserAction::Drag(item) = drag else {
+            panic!("expected an outgoing drag")
+        };
+        item
     }
 
     #[test]

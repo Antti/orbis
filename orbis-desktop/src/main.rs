@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
+#[cfg(target_os = "macos")]
+mod drag;
 mod operations;
 mod theme;
 mod worker;
