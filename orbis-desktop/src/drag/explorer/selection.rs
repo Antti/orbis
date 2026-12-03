@@ -1,9 +1,7 @@
 use super::Entry;
-use crate::operations::ContentPath;
-use crate::operations::{PackageContents, Result};
+use crate::operations::{ContentPath, PackageContents, Result};
 use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope};
-use std::collections::HashMap;
-use std::{io, sync::Arc};
+use std::{collections::HashMap, io, sync::Arc};
 use virtual_file_transfer::{FactorySource, SourceReader, VirtualFile};
 
 // Only keep failures. Index on the browse worker so starting any drag takes a lookup,
@@ -21,20 +19,22 @@ impl InvalidDragNames {
             if progress.is_cancelled() {
                 return Err(ExtractError::Cancelled.into());
             }
-            // A nested drag omits the ancestors of its root. An incompatible name or
-            // overlong path can become valid when dragging a deeper row.
+            let Some(mut error) = name_error(&row.path) else {
+                continue;
+            };
+            // Files are staged under their original package path. An invalid staging
+            // component still affects a file dragged from below that component.
+            let staging_error = row
+                .bytes
+                .and_then(|_| row.path.split('/').find_map(name_error));
             let mut start = 0;
             loop {
                 let relative = &row.path[start..];
-                // VirtualFile's constructor exposes the crate's Windows name validation.
-                let empty = FactorySource::new(|| Ok(SourceReader::seekable(io::Cursor::new([]))));
-                let Err(error) = VirtualFile::new(relative, Box::new(empty)) else {
-                    break;
-                };
                 let end = relative.find('/').map(|offset| start + offset);
                 let root = &row.path[..end.unwrap_or(row.path.len())];
+                let reason = staging_error.as_ref().unwrap_or(&error);
                 let message: Arc<str> =
-                    format!("Cannot drag {} to File Explorer: {error}", row.path).into();
+                    format!("Cannot drag {} to File Explorer: {reason}", row.path).into();
                 if row.scope != ExtractionScope::Filesystem {
                     invalid
                         .metadata
@@ -46,6 +46,13 @@ impl InvalidDragNames {
                 }
                 let Some(end) = end else { break };
                 start = end + 1;
+                if staging_error.is_none() {
+                    // Selecting a deeper row can bring the advertised path under the limit.
+                    let Some(next) = name_error(&row.path[start..]) else {
+                        break;
+                    };
+                    error = next;
+                }
             }
         }
         Ok(invalid)
@@ -65,6 +72,12 @@ impl InvalidDragNames {
             None => Ok(()),
         }
     }
+}
+
+// VirtualFile validates Windows components and the UTF-16 descriptor limit at construction.
+fn name_error(path: &str) -> Option<virtual_file_transfer::Error> {
+    let empty = FactorySource::new(|| Ok(SourceReader::seekable(io::Cursor::new([]))));
+    VirtualFile::new(path, Box::new(empty)).err()
 }
 
 #[derive(Clone, Debug)]
