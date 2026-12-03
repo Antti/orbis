@@ -25,6 +25,8 @@ pub struct PackageContents {
     pub package: PackageSource,
     pub items: Vec<ContentPath>,
     pub unavailable: Option<UnavailableLayer>,
+    #[cfg(windows)]
+    pub(crate) invalid_drag_names: crate::drag::InvalidDragNames,
     // Paths (including parent folders) that would request conflicting outputs in the combined view.
     requires_layer: BTreeSet<String>,
 }
@@ -85,9 +87,16 @@ impl PackageContents {
             items,
             unavailable,
             requires_layer: BTreeSet::new(),
+            #[cfg(windows)]
+            invalid_drag_names: Default::default(),
         };
         listing.add_filesystem(files, progress)?;
         listing.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        #[cfg(windows)]
+        {
+            listing.invalid_drag_names =
+                crate::drag::InvalidDragNames::index(&listing.items, progress)?;
+        }
         if progress.is_cancelled() {
             return Err(ExtractError::Cancelled.into());
         }

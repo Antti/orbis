@@ -1,6 +1,6 @@
 use super::*;
-use crate::operations;
-use orbis_cli::SilentProgress;
+use crate::operations::{self, ContentPath, PackageContents};
+use orbis_cli::{ExtractionScope, SilentProgress};
 use std::fs;
 use windows::{
     Win32::{
@@ -22,7 +22,7 @@ use windows::{
 
 // uroot/sce_sys contains the game file and an explicitly empty directory.
 // Package metadata contributes param.sfo to the same folder in the combined view.
-fn listing(root: &Path) -> PackageContents {
+fn listing(root: &Path) -> Arc<PackageContents> {
     let path = root.join("test.pkg");
     fs::write(&path, crate::drag::fixtures::pkg_with_empty_folder()).unwrap();
     let Outcome::Inspected(info) =
@@ -35,10 +35,10 @@ fn listing(root: &Path) -> PackageContents {
     else {
         panic!("expected contents")
     };
-    contents
+    Arc::new(contents)
 }
 
-fn select(contents: &PackageContents, path: &str, scope: ExtractionScope) -> Item {
+fn select(contents: &Arc<PackageContents>, path: &str, scope: ExtractionScope) -> Item {
     Item::from_row(
         contents,
         contents.items.iter().position(|e| e.path == path).unwrap(),
@@ -131,7 +131,12 @@ fn shell_copies_selected_files_and_folders_including_empty_directories() {
     let _ole = OleApartment::enter().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let listing = listing(temp.path());
-    for path in ["sce_sys", "sce_sys/empty", "sce_sys/payload.txt"] {
+    for (path, asynchronous) in [
+        ("sce_sys", false),
+        ("sce_sys", true),
+        ("sce_sys/empty", true),
+        ("sce_sys/payload.txt", true),
+    ] {
         let dest = tempfile::tempdir().unwrap();
         let (object, transfer) =
             prepare_offer(select(&listing, path, ExtractionScope::Filesystem)).unwrap();
@@ -139,33 +144,50 @@ fn shell_copies_selected_files_and_folders_including_empty_directories() {
             SHCreateItemFromParsingName(&HSTRING::from(dest.path().as_os_str()), None).unwrap()
         };
         let target: IDropTarget = unsafe { folder.BindToHandler(None, &BHID_SFUIObject).unwrap() };
-        std::thread::scope(|threads| {
-            let object = object;
-            let worker = threads.spawn(move || transfer.run(&SilentProgress));
-            // Run the receiving copy synchronously so Drop returns after the
-            // filesystem is populated, even on a headless Windows CI runner.
-            let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
-            let mut effect = DROPEFFECT_COPY;
+        let worker = std::thread::spawn(move || transfer.run(&SilentProgress));
+        let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
+        let mut effect = DROPEFFECT_COPY;
+        unsafe {
+            capability.SetAsyncMode(asynchronous).unwrap();
+            target
+                .DragEnter(
+                    &object,
+                    MK_LBUTTON | MK_CONTROL,
+                    POINTL::default(),
+                    &mut effect,
+                )
+                .unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            target
+                .Drop(&object, MK_CONTROL, POINTL::default(), &mut effect)
+                .unwrap();
+        }
+        if !unsafe { capability.InOperation().unwrap() }.as_bool() {
+            unsafe { capability.SetAsyncMode(false).unwrap() };
+        }
+        drop(capability);
+        drop(object);
+        drop(target);
+        // Keep the source STA dispatching while Explorer's background copy releases the offer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !worker.is_finished() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+            };
+            let mut message = MSG::default();
             unsafe {
-                capability.SetAsyncMode(false).unwrap();
-                target
-                    .DragEnter(
-                        &object,
-                        MK_LBUTTON | MK_CONTROL,
-                        POINTL::default(),
-                        &mut effect,
-                    )
-                    .unwrap();
-                assert_eq!(effect, DROPEFFECT_COPY);
-                target
-                    .Drop(&object, MK_CONTROL, POINTL::default(), &mut effect)
-                    .unwrap();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
             }
-            drop(capability);
-            drop(object);
-            drop(target);
-            worker.join().unwrap().unwrap();
-        });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Shell copy did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.join().unwrap().unwrap();
         match path {
             "sce_sys" => {
                 assert_eq!(
@@ -189,5 +211,157 @@ fn shell_copies_selected_files_and_folders_including_empty_directories() {
             _ => assert_eq!(fs::read(dest.path().join("payload.txt")).unwrap(), b"game"),
         }
         assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn invalid_windows_names_fail_before_offering_the_selected_layer() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut listing = listing(temp.path());
+    let contents = Arc::get_mut(&mut listing).unwrap();
+    let long = format!("sce_sys/{}/{}", "a".repeat(150), "b".repeat(110));
+    for path in [
+        "sce_sys/level?.bin",
+        "sce_sys/NUL.txt",
+        "sce_sys/trailing.",
+        &long,
+    ] {
+        contents.items.push(ContentPath {
+            path: path.to_owned(),
+            bytes: Some(3),
+            scope: ExtractionScope::Filesystem,
+        });
+    }
+    contents.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    contents.invalid_drag_names =
+        InvalidDragNames::index(&contents.items, &SilentProgress).unwrap();
+    for path in ["sce_sys/level?.bin", "sce_sys/NUL.txt", "sce_sys/trailing."] {
+        let err = prepare_offer(select(&listing, path, ExtractionScope::Filesystem)).unwrap_err();
+        assert!(err.to_string().contains(path));
+    }
+    let root = select(&listing, "sce_sys", ExtractionScope::All);
+    assert!(
+        prepare_offer(root)
+            .unwrap_err()
+            .to_string()
+            .contains("sce_sys/")
+    );
+    select(&listing, "sce_sys", ExtractionScope::Metadata)
+        .selection
+        .validate()
+        .unwrap();
+    // The full package path exceeds the descriptor limit, but its leaf is a valid drag.
+    select(&listing, &long, ExtractionScope::Filesystem)
+        .selection
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn large_folder_enters_the_drag_without_rendering_descriptors() {
+    use windows::Win32::System::Com::DATADIR_GET;
+    let _ole = OleApartment::enter().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut listing = listing(temp.path());
+    let contents = Arc::get_mut(&mut listing).unwrap();
+    contents.items.extend((0..100_000).map(|i| ContentPath {
+        path: format!("sce_sys/texture-{i:06}"),
+        bytes: Some(4),
+        scope: ExtractionScope::Filesystem,
+    }));
+    contents.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    contents.invalid_drag_names =
+        InvalidDragNames::index(&contents.items, &SilentProgress).unwrap();
+    let (object, transfer) =
+        prepare_offer(select(&listing, "sce_sys", ExtractionScope::Filesystem)).unwrap();
+    let formats = unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32).unwrap() };
+    unsafe {
+        object
+            .QueryGetData(&directories::descriptor_format().unwrap())
+            .ok()
+            .unwrap()
+    };
+    drop(formats);
+    assert!(
+        transfer.cancel.get().is_none(),
+        "the stream table was built during the gesture"
+    );
+    let stage = transfer.stage.path().to_owned();
+    drop(object);
+    assert!(matches!(
+        transfer.run(&SilentProgress).unwrap(),
+        Outcome::DragDismissed
+    ));
+    assert!(!stage.exists());
+}
+
+#[test]
+fn cancelling_an_async_stream_cleans_up_and_allows_a_second_drop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::Foundation::{E_ABORT, S_OK};
+
+    #[derive(Default)]
+    struct Progress(AtomicBool);
+    impl ExtractProgress for Progress {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    let _ole = OleApartment::enter().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let listing = listing(temp.path());
+    for cancel in [true, false] {
+        let (object, transfer) = prepare_offer(select(
+            &listing,
+            "sce_sys/payload.txt",
+            ExtractionScope::Filesystem,
+        ))
+        .unwrap();
+        let stage = transfer.stage.path().to_owned();
+        let progress = Arc::new(Progress::default());
+        let worker_progress = progress.clone();
+        let worker = std::thread::spawn(move || transfer.run(&*worker_progress));
+        let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
+        unsafe {
+            capability.SetAsyncMode(true).unwrap();
+            capability.StartOperation(None).unwrap();
+            assert!(capability.InOperation().unwrap().as_bool());
+        }
+        let format = FORMATETC {
+            cfFormat: unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16,
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: 0,
+            tymed: TYMED_ISTREAM.0 as u32,
+            ..Default::default()
+        };
+        let medium = directories::Medium(unsafe { object.GetData(&format).unwrap() });
+        let stream = unsafe { medium.0.u.pstm.as_ref().unwrap() };
+        let mut byte = 0u8;
+        let mut count = 0;
+        let read = |byte: &mut u8, count: &mut u32| unsafe {
+            stream.Read(std::ptr::from_mut(byte).cast(), 1, Some(count))
+        };
+        assert_eq!(read(&mut byte, &mut count), S_OK);
+        assert_eq!((byte, count), (b'g', 1));
+        if cancel {
+            progress.0.store(true, Ordering::Release);
+            assert!(worker.join().unwrap().is_err());
+            assert_eq!(read(&mut byte, &mut count), E_ABORT);
+            assert_eq!(count, 0);
+            unsafe { capability.EndOperation(E_ABORT, None, 0).unwrap() };
+            drop((medium, capability, object));
+        } else {
+            assert_eq!(read(&mut byte, &mut count), S_OK);
+            assert_eq!((byte, count), (b'a', 1));
+            unsafe {
+                capability
+                    .EndOperation(S_OK, None, DROPEFFECT_COPY.0)
+                    .unwrap()
+            };
+            drop((medium, capability, object));
+            worker.join().unwrap().unwrap();
+        }
+        assert!(!stage.exists());
     }
 }
