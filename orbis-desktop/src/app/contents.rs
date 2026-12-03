@@ -210,9 +210,14 @@ impl ContentsBrowser {
                                             "Included with the selected folder"
                                         });
                                     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-                                    if response.enabled() {
-                                        let drag = response.interact(egui::Sense::drag())
-                                            .on_hover_text(format!("{}\n{}", item.path, crate::drag::HINT))
+                                    if ui.is_enabled() && !needs_layer {
+                                        let drag = if inherited {
+                                            // A checked parent disables this checkbox, but its child can still be dragged.
+                                            ui.interact(response.rect, response.id.with("drag"), egui::Sense::click_and_drag())
+                                        } else {
+                                            response.interact(egui::Sense::drag())
+                                        };
+                                        let drag = drag.on_hover_text(format!("{}\n{}", item.path, crate::drag::HINT))
                                             .on_hover_cursor(egui::CursorIcon::Grab);
                                         if drag.drag_started_by(egui::PointerButton::Primary) {
                                             dragged = Some(index);
@@ -291,6 +296,29 @@ mod tests {
         fs::write(&path, features::signed_pkg()).unwrap();
         let mut app = open_browser(&path);
         let browser = app.contents.as_mut().unwrap();
+        let item = drag_row(browser, "hello.txt");
+        assert_eq!(item.path, "hello.txt");
+        assert_eq!(item.scope, ExtractionScope::Filesystem);
+        assert!(browser.selected.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    #[test]
+    fn dragging_a_child_preserves_the_checked_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        fs::write(&path, features::signed_pkg()).unwrap();
+        let mut app = open_browser(&path);
+        click(&mut app, "sce_sys/");
+        let browser = app.contents.as_mut().unwrap();
+        let item = drag_row(browser, "sce_sys/param.sfo");
+        assert_eq!(item.path, "sce_sys/param.sfo");
+        assert_eq!(item.scope, ExtractionScope::Metadata);
+        assert_eq!(browser.selected, BTreeSet::from(["sce_sys".to_owned()]));
+    }
+
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    fn drag_row(browser: &mut ContentsBrowser, name: &str) -> crate::drag::Item {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut render = |events| {
@@ -311,7 +339,7 @@ mod tests {
         let rect = tree
             .nodes
             .iter()
-            .find(|(_, n)| n.label() == Some("hello.txt"))
+            .find(|(_, n)| n.label() == Some(name))
             .unwrap()
             .1
             .bounds()
@@ -331,9 +359,7 @@ mod tests {
         let BrowserAction::Drag(item) = drag else {
             panic!("expected an outgoing drag")
         };
-        assert_eq!(item.path, "hello.txt");
-        assert_eq!(item.scope, ExtractionScope::Filesystem);
-        assert!(browser.selected.is_empty());
+        item
     }
 
     #[test]

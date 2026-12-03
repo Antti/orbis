@@ -100,15 +100,19 @@ impl OrbisApp {
                         contents::BrowserAction::Back => self.contents = None,
                         #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
                         contents::BrowserAction::Drag(item) => {
-                            self.native_drag_position = ui.input(|i| i.pointer.interact_pos());
                             #[cfg(target_os = "linux")]
-                            let result = self
+                            let operation = self
                                 .linux_drag
                                 .get_or_insert_with(|| crate::drag::LinuxDrag::attach(frame))
-                                .begin(item)
-                                .map(|op| self.start(op));
+                                .begin(item);
+                            let start = |op| {
+                                self.native_drag_position = ui.input(|i| i.pointer.interact_pos());
+                                self.start(op);
+                            };
+                            #[cfg(target_os = "linux")]
+                            let result = operation.map(start);
                             #[cfg(not(target_os = "linux"))]
-                            let result = crate::drag::begin(frame, item, |op| self.start(op));
+                            let result = crate::drag::begin(frame, item, start);
                             if let Err(error) = result {
                                 self.local_error("Could not start drag", error.to_string());
                             }
