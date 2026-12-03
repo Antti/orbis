@@ -24,9 +24,8 @@ zeroize = "1.8"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSPasteboard", "NSResponder", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSObject", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSObject", "NSOperation", "NSPathUtilities", "NSProcessInfo", "NSString", "NSURL"] }
 raw-window-handle = "0.6"
-tempfile = "3"
 
 [dev-dependencies]
 orbis-pfs.workspace = true

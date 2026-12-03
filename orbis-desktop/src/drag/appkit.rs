@@ -201,12 +201,27 @@ pub(super) fn begin(
     );
     // AppKit accepts an NSImage as the contents.
     unsafe { item.setDraggingFrame_contents(frame, icon.as_deref().map(|image| image.as_ref())) };
-    view.beginDraggingSessionWithItems_event_source(
-        &NSArray::from_retained_slice(&[item]),
-        &event,
-        ProtocolObject::from_ref(&*source),
+    let items = NSArray::from_retained_slice(&[item]);
+    let source = ProtocolObject::<dyn NSDraggingSource>::from_ref(&*source);
+    // AppKit documents nil on failure. The generated NSView binding requires a non-null return.
+    // The receiver and arguments match the native declaration.
+    require_drag_session(unsafe {
+        msg_send![view, beginDraggingSessionWithItems: &*items, event: &*event, source: source]
+    })
+}
+
+fn require_drag_session(session: Option<Retained<NSDraggingSession>>) -> Result<()> {
+    session
+        .map(drop)
+        .ok_or_else(|| "Finder could not start the drag session.".into())
+}
+
+#[test]
+fn rejected_session_reports_a_drag_error() {
+    assert_eq!(
+        require_drag_session(None).unwrap_err().to_string(),
+        "Finder could not start the drag session."
     );
-    Ok(())
 }
 
 // Invoke the provider through Objective-C dispatch, as Finder does.

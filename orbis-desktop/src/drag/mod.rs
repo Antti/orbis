@@ -4,10 +4,10 @@ mod appkit;
 mod fixtures;
 
 use crate::operations::{self, Failure, Operation, Outcome, OutputFolder, PackageSource, Result};
-use objc2_foundation::{NSFileManager, NSURL};
+use objc2::rc::Retained;
+use objc2_foundation::{NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL};
 use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     time::Duration,
@@ -21,18 +21,47 @@ pub struct Item {
     pub scope: ExtractionScope,
 }
 
+// Foundation allocates a fresh directory in the user's domain on the destination volume.
+// Keeping partial files here avoids inheriting a shared drop folder's access control list.
+struct StagingDirectory(Retained<NSURL>);
+
+impl StagingDirectory {
+    fn for_drop_folder(parent: &Path) -> Result<Self> {
+        let folder = NSURL::from_directory_path(parent).ok_or("Invalid drop folder")?;
+        NSFileManager::defaultManager()
+            .URLForDirectory_inDomain_appropriateForURL_create_error(
+                NSSearchPathDirectory::ItemReplacementDirectory,
+                NSSearchPathDomainMask::UserDomainMask,
+                Some(&folder),
+                true,
+            )
+            .map(Self)
+            .map_err(|error| error.localizedDescription().to_string().into())
+    }
+
+    fn path(&self) -> Result<PathBuf> {
+        self.0
+            .to_file_path()
+            .ok_or_else(|| "Invalid staging path".into())
+    }
+}
+
+impl Drop for StagingDirectory {
+    fn drop(&mut self) {
+        let _ = NSFileManager::defaultManager().removeItemAtURL_error(&self.0);
+    }
+}
+
 impl Item {
     fn write(&self, destination: &Path, progress: &impl ExtractProgress) -> Result<Outcome> {
         let parent = destination.parent().ok_or("Missing drop destination")?;
         let mut pkg = self.package.open()?;
-        // Stage beside the drop so moving a completed folder does not copy its payload again.
-        let stage = tempfile::Builder::new()
-            .prefix(".orbis-drag-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)?;
+        let target = NSURL::from_file_path(destination).ok_or("Invalid drop destination")?;
+        let stage = StagingDirectory::for_drop_folder(parent)?;
+        let root = stage.path()?;
         let report = operations::extract_paths(
             &mut pkg,
-            stage.path(),
+            &root,
             false,
             self.scope,
             std::slice::from_ref(&self.path),
@@ -47,9 +76,7 @@ impl Item {
         if progress.is_cancelled() {
             return Err(ExtractError::Cancelled.into());
         }
-        let source =
-            NSURL::from_file_path(stage.path().join(&self.path)).ok_or("Invalid staging path")?;
-        let target = NSURL::from_file_path(destination).ok_or("Invalid drop destination")?;
+        let source = NSURL::from_file_path(root.join(&self.path)).ok_or("Invalid staging path")?;
         NSFileManager::defaultManager()
             .moveItemAtURL_toURL_error(&source, &target)
             .map_err(|error| error.localizedDescription().to_string())?;
@@ -171,40 +198,60 @@ mod tests {
     }
 
     #[test]
-    fn folder_promises_preserve_standalone_and_nested_empty_directories_in_private_staging() {
-        struct ObserveStage<'a>(&'a Path, std::sync::atomic::AtomicBool);
-        impl ExtractProgress for ObserveStage<'_> {
-            fn is_cancelled(&self) -> bool {
-                let Some(stage) = fs::read_dir(self.0).unwrap().flatten().find(|entry| {
-                    entry
-                        .file_name()
-                        .as_encoded_bytes()
-                        .starts_with(b".orbis-drag-")
-                }) else {
-                    return false;
-                };
-                assert_eq!(
-                    stage.metadata().unwrap().permissions().mode() & 0o777,
-                    0o700
-                );
-                self.1.store(true, std::sync::atomic::Ordering::Relaxed);
-                false
-            }
+    fn replacement_directory_avoids_inherited_drop_permissions_and_cleans_up() {
+        use std::{os::unix::fs::MetadataExt, process::Command};
+
+        fn has_shared_acl(path: &Path) -> bool {
+            let listing = Command::new("/bin/ls")
+                .arg("-lde")
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(listing.status.success());
+            String::from_utf8(listing.stdout)
+                .unwrap()
+                .lines()
+                .any(|line| line.contains("allow list,search,readattr"))
         }
 
+        let shared = tempfile::tempdir().unwrap();
+        let status = Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "everyone allow list,search,readattr,directory_inherit,file_inherit",
+            ])
+            .arg(shared.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let control = shared.path().join("control");
+        fs::create_dir(&control).unwrap();
+        assert!(has_shared_acl(&control));
+
+        let stage = StagingDirectory::for_drop_folder(shared.path()).unwrap();
+        let root = stage.path().unwrap();
+        let metadata = fs::metadata(&root).unwrap();
+        assert_eq!(metadata.dev(), fs::metadata(shared.path()).unwrap().dev());
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+        assert!(!has_shared_acl(&root));
+        fs::write(root.join("partial"), b"partial output").unwrap();
+        drop(stage);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn folder_promises_preserve_standalone_and_nested_empty_directories() {
         let root = tempfile::tempdir().unwrap();
         let package = package(root.path());
         for selection in ["sce_sys/empty", "sce_sys"] {
             let destination = root.path().join(selection.rsplit('/').next().unwrap());
-            let progress = ObserveStage(root.path(), false.into());
             let item = Item {
                 path: selection.into(),
                 package: package.clone(),
                 directory: true,
                 scope: ExtractionScope::Filesystem,
             };
-            deliver(item, &destination, &progress).unwrap();
-            assert!(progress.1.load(std::sync::atomic::Ordering::Relaxed));
+            deliver(item, &destination, &SilentProgress).unwrap();
             let empty = if selection == "sce_sys" {
                 assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
                 assert_eq!(fs::read(destination.join("payload.txt")).unwrap(), b"game");
