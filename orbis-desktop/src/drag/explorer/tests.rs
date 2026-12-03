@@ -219,9 +219,15 @@ fn invalid_windows_names_fail_before_offering_the_selected_layer() {
     let temp = tempfile::tempdir().unwrap();
     let mut listing = listing(temp.path());
     let contents = Arc::get_mut(&mut listing).unwrap();
-    let long = format!("sce_sys/{}/{}", "a".repeat(150), "b".repeat(110));
+    let long = format!("deep/{}/{}", "a".repeat(150), "b".repeat(110));
+    contents.items.push(ContentPath {
+        path: "deep".into(),
+        bytes: None,
+        scope: ExtractionScope::Filesystem,
+    });
     for path in [
         "sce_sys/level?.bin",
+        "sce_sys/bad?/regular.bin",
         "sce_sys/NUL.txt",
         "sce_sys/trailing.",
         &long,
@@ -235,7 +241,12 @@ fn invalid_windows_names_fail_before_offering_the_selected_layer() {
     contents.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     contents.invalid_drag_names =
         InvalidDragNames::index(&contents.items, &SilentProgress).unwrap();
-    for path in ["sce_sys/level?.bin", "sce_sys/NUL.txt", "sce_sys/trailing."] {
+    for path in [
+        "sce_sys/level?.bin",
+        "sce_sys/bad?/regular.bin",
+        "sce_sys/NUL.txt",
+        "sce_sys/trailing.",
+    ] {
         let err = prepare_offer(select(&listing, path, ExtractionScope::Filesystem)).unwrap_err();
         assert!(err.to_string().contains(path));
     }
@@ -250,6 +261,12 @@ fn invalid_windows_names_fail_before_offering_the_selected_layer() {
         .selection
         .validate()
         .unwrap();
+    assert!(
+        prepare_offer(select(&listing, "deep", ExtractionScope::Filesystem))
+            .unwrap_err()
+            .to_string()
+            .contains(&long)
+    );
     // The full package path exceeds the descriptor limit, but its leaf is a valid drag.
     select(&listing, &long, ExtractionScope::Filesystem)
         .selection
@@ -287,6 +304,10 @@ fn large_folder_enters_the_drag_without_rendering_descriptors() {
         "the stream table was built during the gesture"
     );
     let stage = transfer.stage.path().to_owned();
+    let names = descriptors(&object);
+    assert_eq!(names.len(), 100_003); // Root, payload, empty folder, and generated files.
+    assert_eq!(names.last().unwrap().0, r"sce_sys\texture-099999");
+    assert!(fs::read_dir(&stage).unwrap().next().is_none());
     drop(object);
     assert!(matches!(
         transfer.run(&SilentProgress).unwrap(),
@@ -311,7 +332,12 @@ fn cancelling_an_async_stream_cleans_up_and_allows_a_second_drop() {
     let _ole = OleApartment::enter().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let listing = listing(temp.path());
-    for cancel in [true, false] {
+    enum Finish {
+        AppCancel,
+        ExplorerCancel,
+        Complete,
+    }
+    for finish in [Finish::AppCancel, Finish::ExplorerCancel, Finish::Complete] {
         let (object, transfer) = prepare_offer(select(
             &listing,
             "sce_sys/payload.txt",
@@ -344,7 +370,7 @@ fn cancelling_an_async_stream_cleans_up_and_allows_a_second_drop() {
         };
         assert_eq!(read(&mut byte, &mut count), S_OK);
         assert_eq!((byte, count), (b'g', 1));
-        if cancel {
+        if matches!(finish, Finish::AppCancel) {
             progress.0.store(true, Ordering::Release);
             assert!(worker.join().unwrap().is_err());
             assert_eq!(read(&mut byte, &mut count), E_ABORT);
@@ -352,13 +378,19 @@ fn cancelling_an_async_stream_cleans_up_and_allows_a_second_drop() {
             unsafe { capability.EndOperation(E_ABORT, None, 0).unwrap() };
             drop((medium, capability, object));
         } else {
-            assert_eq!(read(&mut byte, &mut count), S_OK);
-            assert_eq!((byte, count), (b'a', 1));
-            unsafe {
-                capability
-                    .EndOperation(S_OK, None, DROPEFFECT_COPY.0)
-                    .unwrap()
+            let (result, effect) = if matches!(finish, Finish::ExplorerCancel) {
+                (E_ABORT, 0)
+            } else {
+                let mut rest = [0u8; 3];
+                assert_eq!(
+                    unsafe { stream.Read(rest.as_mut_ptr().cast(), 3, Some(&mut count)) },
+                    S_OK
+                );
+                assert_eq!(count, 3);
+                assert_eq!(&rest, b"ame");
+                (S_OK, DROPEFFECT_COPY.0)
             };
+            unsafe { capability.EndOperation(result, None, effect).unwrap() };
             drop((medium, capability, object));
             worker.join().unwrap().unwrap();
         }
