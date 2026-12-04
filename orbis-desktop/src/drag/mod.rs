@@ -13,7 +13,7 @@ pub use finder::{Transfer, begin};
 #[cfg(windows)]
 mod explorer;
 #[cfg(windows)]
-pub(crate) use explorer::InvalidDragNames;
+pub(crate) use explorer::ExplorerIndex;
 #[cfg(windows)]
 pub use explorer::{Transfer, begin};
 

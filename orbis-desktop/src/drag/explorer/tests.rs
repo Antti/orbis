@@ -17,7 +17,7 @@ use windows::{
             SHCreateItemFromParsingName,
         },
     },
-    core::HSTRING,
+    core::{AgileReference, HSTRING},
 };
 
 // uroot/sce_sys contains the game file and an explicitly empty directory.
@@ -44,6 +44,16 @@ fn select(contents: &Arc<PackageContents>, path: &str, scope: ExtractionScope) -
         contents.items.iter().position(|e| e.path == path).unwrap(),
         scope,
     )
+}
+
+fn file_contents(index: i32) -> FORMATETC {
+    FORMATETC {
+        cfFormat: unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16,
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: index,
+        tymed: TYMED_ISTREAM.0 as u32,
+        ..Default::default()
+    }
 }
 
 fn descriptors(object: &IDataObject) -> Vec<(String, bool)> {
@@ -239,8 +249,7 @@ fn invalid_windows_names_fail_before_offering_the_selected_layer() {
         });
     }
     contents.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    contents.invalid_drag_names =
-        InvalidDragNames::index(&contents.items, &SilentProgress).unwrap();
+    contents.explorer_index = ExplorerIndex::index(&contents.items, &SilentProgress).unwrap();
     for path in [
         "sce_sys/level?.bin",
         "sce_sys/bad?/regular.bin",
@@ -287,8 +296,7 @@ fn large_folder_enters_the_drag_without_rendering_descriptors() {
         scope: ExtractionScope::Filesystem,
     }));
     contents.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    contents.invalid_drag_names =
-        InvalidDragNames::index(&contents.items, &SilentProgress).unwrap();
+    contents.explorer_index = ExplorerIndex::index(&contents.items, &SilentProgress).unwrap();
     let (object, transfer) =
         prepare_offer(select(&listing, "sce_sys", ExtractionScope::Filesystem)).unwrap();
     let formats = unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32).unwrap() };
@@ -298,9 +306,22 @@ fn large_folder_enters_the_drag_without_rendering_descriptors() {
             .ok()
             .unwrap()
     };
+    use windows::Win32::{
+        Foundation::{DV_E_LINDEX, DV_E_TYMED, S_OK},
+        System::Com::TYMED_HGLOBAL,
+    };
+    for (index, expected) in [(1, S_OK), (100_002, S_OK), (100_003, DV_E_LINDEX)] {
+        assert_eq!(
+            unsafe { object.QueryGetData(&file_contents(index)) },
+            expected
+        );
+    }
+    let mut invalid_medium = file_contents(1);
+    invalid_medium.tymed = TYMED_HGLOBAL.0 as u32;
+    assert_eq!(unsafe { object.QueryGetData(&invalid_medium) }, DV_E_TYMED);
     drop(formats);
     assert!(
-        transfer.cancel.get().is_none(),
+        !transfer.session.has_stream_table(),
         "the stream table was built during the gesture"
     );
     let stage = transfer.stage.path().to_owned();
@@ -373,6 +394,10 @@ fn cancelling_an_async_stream_cleans_up_and_allows_a_second_drop() {
         if matches!(finish, Finish::AppCancel) {
             progress.0.store(true, Ordering::Release);
             assert!(worker.join().unwrap().is_err());
+            assert!(
+                !stage.exists(),
+                "close must be safe with a live Shell stream"
+            );
             assert_eq!(read(&mut byte, &mut count), E_ABORT);
             assert_eq!(count, 0);
             unsafe { capability.EndOperation(E_ABORT, None, 0).unwrap() };
@@ -391,9 +416,166 @@ fn cancelling_an_async_stream_cleans_up_and_allows_a_second_drop() {
                 (S_OK, DROPEFFECT_COPY.0)
             };
             unsafe { capability.EndOperation(result, None, effect).unwrap() };
-            drop((medium, capability, object));
-            worker.join().unwrap().unwrap();
+            if matches!(finish, Finish::ExplorerCancel) {
+                assert_eq!(read(&mut byte, &mut count), E_ABORT);
+                assert!(worker.join().unwrap().is_err());
+                assert!(!stage.exists());
+                drop((medium, capability, object));
+            } else {
+                drop((medium, capability, object));
+                worker.join().unwrap().unwrap();
+            }
         }
         assert!(!stage.exists());
     }
+}
+
+#[test]
+fn case_collisions_block_only_selections_containing_both_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut listing = listing(temp.path());
+    let contents = Arc::get_mut(&mut listing).unwrap();
+    use ExtractionScope::{All, Filesystem, Metadata};
+    for (path, bytes, scope) in [
+        ("sce_sys/Menu", None, Filesystem),
+        ("sce_sys/menu", None, Filesystem),
+        ("mixed", None, All),
+        ("mixed/Save", Some(0), Metadata),
+        ("mixed/save", None, Filesystem),
+        ("mixed/save/data", Some(1), Filesystem),
+    ] {
+        contents.items.push(ContentPath {
+            path: path.into(),
+            bytes,
+            scope,
+        });
+    }
+    contents.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    contents.explorer_index = ExplorerIndex::index(&contents.items, &SilentProgress).unwrap();
+    for (path, scope) in [("sce_sys", Filesystem), ("sce_sys", All), ("mixed", All)] {
+        let error = prepare_offer(select(&listing, path, scope)).unwrap_err();
+        assert!(error.to_string().contains("same File Explorer path"));
+    }
+    for (path, scope) in [
+        ("sce_sys", Metadata),
+        ("sce_sys/Menu", Filesystem),
+        ("sce_sys/menu", Filesystem),
+        ("mixed", Metadata),
+        ("mixed", Filesystem),
+    ] {
+        select(&listing, path, scope).selection.validate().unwrap();
+    }
+}
+
+#[test]
+fn cancelling_before_descriptors_revokes_an_empty_folder_offer() {
+    use windows::Win32::Foundation::E_ABORT;
+    let _ole = OleApartment::enter().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (object, transfer) = prepare_offer(select(
+        &listing(temp.path()),
+        "sce_sys/empty",
+        ExtractionScope::Filesystem,
+    ))
+    .unwrap();
+    let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
+    unsafe {
+        capability.SetAsyncMode(true).unwrap();
+        capability.StartOperation(None).unwrap();
+    }
+    let stage = transfer.stage.path().to_owned();
+    let progress = crate::worker::Progress::default();
+    progress
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(transfer.run(&progress).is_err());
+    for format in [directories::descriptor_format().unwrap(), file_contents(0)] {
+        assert_eq!(unsafe { object.QueryGetData(&format) }, E_ABORT);
+        assert_eq!(
+            unsafe { object.GetData(&format) }.err().unwrap().code(),
+            E_ABORT
+        );
+    }
+    assert!(!stage.exists());
+    unsafe {
+        capability.EndOperation(E_ABORT, None, 0).unwrap();
+    }
+}
+
+#[test]
+fn explorer_abort_stops_extraction_while_the_first_stream_is_pending() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+    use windows::Win32::Foundation::E_ABORT;
+
+    struct PauseAtFilesystem {
+        started: Sender<()>,
+        resume: Mutex<Receiver<()>>,
+        bytes: Arc<AtomicU64>,
+    }
+    impl ExtractProgress for PauseAtFilesystem {
+        fn bytes_processed(&self, count: u64) {
+            self.bytes.fetch_add(count, Ordering::Relaxed);
+        }
+        fn phase(&self, phase: &str) {
+            if phase == "Reading filesystem" {
+                self.started.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap();
+            }
+        }
+    }
+
+    let _ole = OleApartment::enter().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (object, transfer) = prepare_offer(select(
+        &listing(temp.path()),
+        "sce_sys/payload.txt",
+        ExtractionScope::Filesystem,
+    ))
+    .unwrap();
+    let stage = transfer.stage.path().to_owned();
+    let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
+    unsafe {
+        capability.SetAsyncMode(true).unwrap();
+        capability.StartOperation(None).unwrap();
+    }
+    let (started, staging) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let bytes = Arc::new(AtomicU64::default());
+    let observed = bytes.clone();
+    let worker = std::thread::spawn(move || {
+        transfer.run(&PauseAtFilesystem {
+            started,
+            resume: Mutex::new(paused),
+            bytes: observed,
+        })
+    });
+    let offer = AgileReference::new(&object).unwrap();
+    let reader = std::thread::spawn(move || {
+        let _ole = OleApartment::enter().unwrap();
+        let object = offer.resolve().unwrap();
+        unsafe { object.GetData(&file_contents(0)) }
+            .map(directories::Medium)
+            .err()
+            .map(|err| err.code())
+    });
+    staging.recv_timeout(Duration::from_secs(20)).unwrap();
+    unsafe {
+        capability.EndOperation(E_ABORT, None, 0).unwrap();
+    }
+    resume.send(()).unwrap();
+    assert_eq!(reader.join().unwrap(), Some(E_ABORT));
+    let error = worker.join().unwrap().unwrap_err();
+    assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        error.downcast_ref::<ExtractError>(),
+        Some(ExtractError::Cancelled)
+    ));
+    assert!(!stage.exists());
 }

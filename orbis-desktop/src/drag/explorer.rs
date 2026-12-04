@@ -3,17 +3,17 @@ use super::Item;
 use crate::operations::{Operation, Outcome, Result};
 use orbis_cli::{ExtractError, ExtractProgress};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use session::Session;
 use std::{
-    fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     time::Duration,
 };
-use virtual_file_transfer::{CancellationToken, SourceReader};
+use virtual_file_transfer::SourceReader;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, WPARAM},
     Graphics::Gdi::ScreenToClient,
@@ -34,7 +34,9 @@ use windows::core::Interface;
 mod data_object;
 mod directories;
 mod selection;
-pub(crate) use selection::InvalidDragNames;
+mod session;
+mod shell_offer;
+pub(crate) use selection::ExplorerIndex;
 pub(super) use selection::Selection;
 #[cfg(test)]
 mod tests;
@@ -49,9 +51,9 @@ type Request = Sender<bool>;
 
 pub struct Transfer {
     item: Item,
-    stage: Arc<tempfile::TempDir>,
+    stage: tempfile::TempDir,
     requests: Receiver<Request>,
-    cancel: Arc<OnceLock<CancellationToken>>,
+    session: Arc<Session>,
 }
 
 impl std::fmt::Debug for Transfer {
@@ -64,11 +66,19 @@ impl std::fmt::Debug for Transfer {
 
 impl Transfer {
     pub fn run(self, progress: &impl ExtractProgress) -> Result<Outcome> {
+        let progress = StagingProgress {
+            inner: progress,
+            session: &self.session,
+        };
+        let result = self.serve(&progress);
+        self.session.cancel();
+        self.stage.close()?;
+        result
+    }
+
+    fn serve(&self, progress: &impl ExtractProgress) -> Result<Outcome> {
         loop {
             if progress.is_cancelled() {
-                if let Some(token) = self.cancel.get() {
-                    token.cancel();
-                }
                 return Err(ExtractError::Cancelled.into());
             }
             match self.requests.recv_timeout(Duration::from_millis(100)) {
@@ -79,6 +89,9 @@ impl Transfer {
                     progress.phase("Copying to File Explorer");
                 }
                 // Explorer releases the data object and its readers after copying.
+                Err(RecvTimeoutError::Disconnected) if progress.is_cancelled() => {
+                    return Err(ExtractError::Cancelled.into());
+                }
                 Err(RecvTimeoutError::Disconnected) => return Ok(Outcome::DragDismissed),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -87,7 +100,8 @@ impl Transfer {
 }
 
 struct Staging {
-    directory: Arc<tempfile::TempDir>,
+    directory: PathBuf,
+    session: Weak<Session>,
     parent: PathBuf,
     request: Sender<Request>,
     prepared: OnceLock<bool>,
@@ -95,6 +109,10 @@ struct Staging {
 
 impl Staging {
     fn open(self: &Arc<Self>, entry: &Entry) -> io::Result<SourceReader> {
+        let session = self.session.upgrade().ok_or_else(session::cancelled)?;
+        if session.is_cancelled() {
+            return Err(session::cancelled());
+        }
         if entry.bytes.is_none() {
             return Ok(SourceReader::seekable(io::Cursor::new([])));
         }
@@ -105,44 +123,69 @@ impl Staging {
         if !prepared {
             return Err(io::Error::other("Could not extract the dragged item"));
         }
-        let file = File::open(
-            self.directory
-                .path()
-                .join(&self.parent)
-                .join(entry.name.as_ref()),
-        )?;
-        Ok(SourceReader::seekable(StagedFile {
-            file,
-            _staging: self.clone(),
-        }))
+        session.open(
+            &self.directory.join(&self.parent).join(entry.name.as_ref()),
+            self.clone(),
+        )
     }
 }
 
-// The receiver may keep the IStream after releasing its IDataObject. Drop the
-// file handle before releasing the temporary directory and the worker.
-struct StagedFile {
-    file: File,
-    _staging: Arc<Staging>,
+// Keep extraction's normal progress reporting and cancellation checkpoints.
+struct StagingProgress<'a, P> {
+    inner: &'a P,
+    session: &'a Session,
 }
 
-impl Read for StagedFile {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.file.read(buffer)
+impl<P: ExtractProgress> ExtractProgress for StagingProgress<'_, P> {
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled() || self.session.is_cancelled()
     }
-}
-
-impl Seek for StagedFile {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.file.seek(pos)
+    fn phase(&self, name: &str) {
+        self.inner.phase(name);
+    }
+    fn warning(&self, warning: &str) {
+        self.inner.warning(warning);
+    }
+    fn bytes_total(&self, bytes: u64) {
+        self.inner.bytes_total(bytes);
+    }
+    fn bytes_processed(&self, bytes: u64) {
+        self.inner.bytes_processed(bytes);
+    }
+    fn entry_start(&self, path: &Path, current: usize, total: usize) {
+        self.inner.entry_start(path, current, total);
+    }
+    fn entry_skipped(&self, path: &Path, reason: &str) {
+        self.inner.entry_skipped(path, reason);
+    }
+    fn entries_completed(&self, extracted: usize, skipped: usize) {
+        self.inner.entries_completed(extracted, skipped);
+    }
+    fn pfs_start(&self, total: usize) {
+        self.inner.pfs_start(total);
+    }
+    fn pfs_directory(&self, path: &Path) {
+        self.inner.pfs_directory(path);
+    }
+    fn pfs_file(&self, path: &Path, size: u64) {
+        self.inner.pfs_file(path, size);
+    }
+    fn pfs_file_completed(&self, written: u64) {
+        self.inner.pfs_file_completed(written);
+    }
+    fn pfs_completed(&self) {
+        self.inner.pfs_completed();
     }
 }
 
 fn prepare_offer(item: Item) -> Result<(IDataObject, Transfer)> {
     item.selection.validate()?;
-    let directory = Arc::new(tempfile::Builder::new().prefix("orbis-drag-").tempdir()?);
+    let directory = tempfile::Builder::new().prefix("orbis-drag-").tempdir()?;
+    let session = Arc::new(Session::new());
     let (request, requests) = mpsc::channel();
     let staging = Arc::new(Staging {
-        directory: directory.clone(),
+        directory: directory.path().to_owned(),
+        session: Arc::downgrade(&session),
         parent: Path::new(&item.path)
             .parent()
             .unwrap_or(Path::new(""))
@@ -150,15 +193,15 @@ fn prepare_offer(item: Item) -> Result<(IDataObject, Transfer)> {
         request,
         prepared: OnceLock::new(),
     });
-    let cancel = Arc::new(OnceLock::new());
-    let offer = data_object::offer(item.selection.clone(), staging, cancel.clone())?;
+    let deferred = data_object::offer(item.selection.clone(), staging)?;
+    let offer = shell_offer::offer(deferred, Arc::downgrade(&session))?;
     Ok((
         offer,
         Transfer {
             item,
             stage: directory,
             requests,
-            cancel,
+            session,
         },
     ))
 }
