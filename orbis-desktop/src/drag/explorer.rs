@@ -44,12 +44,6 @@ pub(super) use selection::Selection;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Debug)]
-pub(super) struct Entry {
-    name: Arc<str>,
-    bytes: Option<u64>,
-}
-
 type Request = Sender<bool>;
 
 pub struct Transfer {
@@ -124,26 +118,25 @@ impl Staging {
         Ok(())
     }
 
-    fn open(self: &Arc<Self>, entry: &Entry) -> io::Result<SourceReader> {
+    fn open(self: &Arc<Self>, name: &str, directory: bool) -> io::Result<SourceReader> {
         let session = self.session.upgrade().ok_or_else(session::cancelled)?;
         if session.is_finished() {
             return Err(session::cancelled());
         }
-        if entry.bytes.is_none() {
+        if directory {
             self.validate_source(&session).map_err(io::Error::other)?;
             return Ok(SourceReader::seekable(io::Cursor::new([])));
         }
-        let prepared = self.prepared.get_or_init(|| {
-            let (reply, result) = mpsc::channel();
-            self.request.send(reply).is_ok() && sync_progress::wait_for_stage(&result, &session)
+        let prepared = session.ui.while_blocked(|| {
+            self.prepared.get_or_init(|| {
+                let (reply, result) = mpsc::channel();
+                self.request.send(reply).is_ok() && sync_progress::wait_for_stage(&result, &session)
+            })
         });
         if !prepared {
             return Err(io::Error::other("Could not extract the dragged item"));
         }
-        session.open(
-            &self.directory.join(&self.parent).join(entry.name.as_ref()),
-            self.clone(),
-        )
+        session.open(&self.directory.join(&self.parent).join(name), self.clone())
     }
 }
 
@@ -200,7 +193,7 @@ impl<P: ExtractProgress> ExtractProgress for StagingProgress<'_, P> {
 fn prepare_offer(item: Item) -> Result<(IDataObject, Transfer)> {
     item.selection.validate()?;
     let directory = tempfile::Builder::new().prefix("orbis-drag-").tempdir()?;
-    let session = Arc::new(Session::new());
+    let session = Arc::new(Session::new(item.selection.clone()));
     let (request, requests) = mpsc::channel();
     let staging = Arc::new(Staging {
         directory: directory.path().to_owned(),
@@ -213,7 +206,7 @@ fn prepare_offer(item: Item) -> Result<(IDataObject, Transfer)> {
         request,
         prepared: OnceLock::new(),
     });
-    let deferred = data_object::offer(item.selection.clone(), staging)?;
+    let deferred = data_object::offer(staging)?;
     let offer = shell_offer::offer(deferred, Arc::downgrade(&session))?;
     Ok((
         offer,
@@ -241,7 +234,11 @@ impl Drop for OleApartment {
     }
 }
 
-pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -> Result<()> {
+pub fn begin(
+    frame: &eframe::Frame,
+    item: Item,
+    start: impl FnOnce(Operation) -> Result<()>,
+) -> Result<()> {
     let RawWindowHandle::Win32(window) = frame.window_handle()?.as_raw() else {
         return Err("File Explorer dragging requires a Windows window.".into());
     };
@@ -259,15 +256,39 @@ pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -
             "The mouse button was released before the drag started. Drag the item again.".into(),
         );
     }
+    run_drag(offer, transfer, start, |offer| {
+        let result = unsafe { SHDoDragDrop(Some(hwnd), offer, None, DROPEFFECT_COPY) };
+        // OLE consumes the mouse-up in its modal loop. Let winit release its
+        // capture as well, so the next click begins a fresh gesture.
+        if !held() {
+            let mut p = POINT::default();
+            unsafe {
+                if GetCursorPos(&mut p).is_ok() && ScreenToClient(hwnd, &mut p).as_bool() {
+                    let xy = u32::from(p.x as u16) | (u32::from(p.y as u16) << 16);
+                    let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(xy as isize));
+                }
+            }
+        }
+        result.map(|_| ())
+    })
+}
+
+// The worker must own the selection before the Shell can request anything.
+// EndOperation owns completion only when the target has negotiated an async drop.
+fn run_drag(
+    offer: IDataObject,
+    transfer: Transfer,
+    start: impl FnOnce(Operation) -> Result<()>,
+    native_drop: impl FnOnce(&IDataObject) -> windows::core::Result<()>,
+) -> Result<()> {
     let capability = offer.cast::<IDataObjectAsyncCapability>()?;
-    unsafe {
-        capability.SetAsyncMode(true)?;
-    }
     let session = transfer.session.clone();
-    start(Operation::DragOut(transfer));
-    let result = unsafe { SHDoDragDrop(Some(hwnd), &offer, None, DROPEFFECT_COPY) };
-    let finish = (|| -> windows::core::Result<()> {
-        result?;
+    start(Operation::DragOut(transfer))?;
+    let outcome = (|| -> windows::core::Result<()> {
+        unsafe {
+            capability.SetAsyncMode(true)?;
+        }
+        session.ui.while_blocked(|| native_drop(&offer))?;
         if !unsafe { capability.InOperation()? }.as_bool() {
             unsafe {
                 capability.SetAsyncMode(false)?;
@@ -276,20 +297,8 @@ pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -
         }
         Ok(())
     })();
-    if let Err(error) = &finish {
+    if let Err(error) = &outcome {
         session.finish(Completion::Failed(error.clone()));
     }
-    // OLE consumes the mouse-up in its modal loop. Let winit release its
-    // capture as well, so the next click begins a fresh gesture.
-    if !held() {
-        let mut p = POINT::default();
-        unsafe {
-            if GetCursorPos(&mut p).is_ok() && ScreenToClient(hwnd, &mut p).as_bool() {
-                let xy = u32::from(p.x as u16) | (u32::from(p.y as u16) << 16);
-                let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(xy as isize));
-            }
-        }
-    }
-    finish?;
-    Ok(())
+    Ok(outcome?)
 }

@@ -159,29 +159,33 @@ fn shell_copies_selected_files_and_folders_including_empty_directories() {
             SHCreateItemFromParsingName(&HSTRING::from(dest.path().as_os_str()), None).unwrap()
         };
         let target: IDropTarget = unsafe { folder.BindToHandler(None, &BHID_SFUIObject).unwrap() };
-        let worker = std::thread::spawn(move || transfer.run(&SilentProgress));
-        let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
-        let mut effect = DROPEFFECT_COPY;
-        unsafe {
-            capability.SetAsyncMode(asynchronous).unwrap();
-            target
-                .DragEnter(
-                    &object,
+        let mut worker = None;
+        run_drag(
+            object,
+            transfer,
+            |op| {
+                worker = Some(std::thread::spawn(move || {
+                    operations::run(op, &SilentProgress)
+                }));
+                Ok(())
+            },
+            |object| unsafe {
+                object
+                    .cast::<IDataObjectAsyncCapability>()?
+                    .SetAsyncMode(asynchronous)?;
+                let mut effect = DROPEFFECT_COPY;
+                target.DragEnter(
+                    object,
                     MK_LBUTTON | MK_CONTROL,
                     POINTL::default(),
                     &mut effect,
-                )
-                .unwrap();
-            assert_eq!(effect, DROPEFFECT_COPY);
-            target
-                .Drop(&object, MK_CONTROL, POINTL::default(), &mut effect)
-                .unwrap();
-        }
-        if !unsafe { capability.InOperation().unwrap() }.as_bool() {
-            unsafe { capability.SetAsyncMode(false).unwrap() };
-        }
-        drop(capability);
-        drop(object);
+                )?;
+                assert_eq!(effect, DROPEFFECT_COPY);
+                target.Drop(object, MK_CONTROL, POINTL::default(), &mut effect)
+            },
+        )
+        .unwrap();
+        let worker = worker.unwrap();
         drop(target);
         // Keep the source STA dispatching while Explorer's background copy releases the offer.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -331,6 +335,10 @@ fn large_folder_enters_the_drag_without_rendering_descriptors() {
     );
     let stage = transfer.stage.path().to_owned();
     let names = descriptors(&object);
+    assert!(
+        !transfer.session.has_stream_table(),
+        "descriptors must not allocate file streams"
+    );
     assert_eq!(names.len(), 100_003); // Root, payload, empty folder, and generated files.
     assert_eq!(names.last().unwrap().0, r"sce_sys\texture-099999");
     assert!(fs::read_dir(&stage).unwrap().next().is_none());
@@ -349,7 +357,6 @@ fn async_completion_releases_staging_while_explorer_retains_the_offer_and_stream
 
     let _ole = OleApartment::enter().unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let listing = listing(temp.path());
     // None simulates the user pressing Cancel in Orbis rather than in Explorer.
     for (result, effect) in [
         (None, 0),
@@ -363,12 +370,17 @@ fn async_completion_releases_staging_while_explorer_retains_the_offer_and_stream
         (Some(ERROR_DISK_FULL.to_hresult()), 0),
         (Some(S_OK), DROPEFFECT_COPY.0),
     ] {
+        let listing = listing(temp.path());
+        let listing_ref = Arc::downgrade(&listing.listing);
         let (object, transfer) = prepare_offer(select(
             &listing,
             "sce_sys/payload.txt",
             ExtractionScope::Filesystem,
         ))
         .unwrap();
+        drop(listing);
+        let session = transfer.session.clone();
+        let files_ref = Arc::downgrade(&session.files().unwrap());
         let stage = transfer.stage.path().to_owned();
         let progress = Arc::new(crate::worker::Progress::default());
         let worker_progress = progress.clone();
@@ -417,6 +429,14 @@ fn async_completion_releases_staging_while_explorer_retains_the_offer_and_stream
             assert!(Failure::from_error(outcome.unwrap_err().as_ref()).cancelled);
         }
         assert!(!stage.exists());
+        assert!(
+            files_ref.upgrade().is_none(),
+            "the finished session retained the stream table"
+        );
+        assert!(
+            listing_ref.upgrade().is_none(),
+            "the Shell retained the listing"
+        );
         assert_eq!(
             unsafe { stream.Read(bytes.as_mut_ptr().cast(), 1, Some(&mut count)) },
             E_ABORT
@@ -614,7 +634,7 @@ fn empty_folder_rechecks_the_selected_package_before_returning_data() {
 }
 
 #[test]
-fn synchronous_staging_can_be_cancelled_while_get_data_blocks_the_caller() {
+fn async_target_requesting_a_stream_on_the_source_thread_can_cancel_staging() {
     use std::time::Instant;
     use windows::Win32::{
         Foundation::E_ABORT,
@@ -672,12 +692,75 @@ fn synchronous_staging_can_be_cancelled_while_get_data_blocks_the_caller() {
         })
         .unwrap();
     let worker = std::thread::spawn(move || transfer.run(&SlowExtraction(session)));
+    let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
+    unsafe {
+        capability.SetAsyncMode(true).unwrap();
+        capability.StartOperation(None).unwrap();
+    }
     let result = unsafe { object.GetData(&file_contents(0)) }.map(directories::Medium);
     let error = result.err();
+    unsafe { capability.EndOperation(E_ABORT, None, 0).unwrap() };
     drop(object);
     let outcome = worker.join().unwrap();
     let error = error.expect("native Cancel should abort the pending stream");
     assert_eq!(error.code(), E_ABORT, "{error}");
     assert!(crate::operations::Failure::from_error(outcome.unwrap_err().as_ref()).cancelled);
     assert!(!stage.exists());
+}
+
+#[test]
+fn failed_worker_start_leaves_the_offer_unpublished_and_releases_the_stage() {
+    let _ole = OleApartment::enter().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (offer, transfer) = prepare_offer(select(
+        &listing(temp.path()),
+        "sce_sys",
+        ExtractionScope::All,
+    ))
+    .unwrap();
+    let path = transfer.stage.path().to_owned();
+    let error = run_drag(
+        offer,
+        transfer,
+        |_| Err("worker failed to start".into()),
+        |_| panic!("entered native drag loop"),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "worker failed to start");
+    assert!(!path.exists());
+}
+
+#[test]
+fn descriptor_table_preserves_directory_attributes_and_64_bit_file_sizes() {
+    use windows::Win32::UI::Shell::FD_FILESIZE;
+    let bytes = (5u64 << 32) + 7;
+    let entries = [
+        ("data", None),
+        ("data/😀", Some(bytes)),
+        ("data/empty.txt", Some(0)),
+    ];
+    directories::descriptors(entries.len(), entries.into_iter())
+        .unwrap()
+        .with_descriptors(|rows| {
+            assert_eq!(rows.len(), 3);
+            for (row, (path, size)) in rows.iter().zip(entries) {
+                let name = row.cFileName;
+                let end = name.iter().position(|&unit| unit == 0).unwrap();
+                assert_eq!(
+                    String::from_utf16(&name[..end]).unwrap(),
+                    path.replace('/', "\\")
+                );
+                assert_eq!(
+                    row.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+                    size.is_none()
+                );
+                assert_eq!(row.dwFlags & FD_FILESIZE.0 as u32 != 0, size.is_some());
+                assert_eq!(
+                    (u64::from(row.nFileSizeHigh) << 32) | u64::from(row.nFileSizeLow),
+                    size.unwrap_or(0)
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
 }

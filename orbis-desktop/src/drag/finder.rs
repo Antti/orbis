@@ -97,12 +97,16 @@ impl Transfer {
     }
 }
 
-pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -> Result<()> {
+pub fn begin(
+    frame: &eframe::Frame,
+    item: Item,
+    start: impl FnOnce(Operation) -> Result<()>,
+) -> Result<()> {
     let (sender, requests) = mpsc::channel();
-    let name = item.path.rsplit('/').next().unwrap_or_default();
-    appkit::begin(frame, name, item.directory, sender)?;
-    start(Operation::DragOut(Transfer { item, requests }));
-    Ok(())
+    let name = item.path.rsplit('/').next().unwrap_or_default().to_owned();
+    let directory = item.directory;
+    start(Operation::DragOut(Transfer { item, requests }))?;
+    appkit::begin(frame, &name, directory, sender)
 }
 
 #[cfg(test)]

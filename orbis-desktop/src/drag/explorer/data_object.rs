@@ -21,38 +21,89 @@ use windows::{
     core::{AgileReference, BOOL, ComObject, Error, HRESULT, Ref, Result, implement},
 };
 
-pub(super) fn offer(
-    selection: Selection,
-    stage: Arc<Staging>,
-) -> crate::operations::Result<ComObject<DeferredFiles>> {
+pub(super) fn offer(stage: Arc<Staging>) -> crate::operations::Result<ComObject<DeferredFiles>> {
     let descriptors = directories::descriptor_format()?.cfFormat;
     let contents = unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16;
     if contents == 0 {
         return Err(Error::from_thread().into());
     }
     Ok(ComObject::new(DeferredFiles {
-        selection,
         stage,
-        count: OnceLock::new(),
         descriptors,
         contents,
-        rendered: OnceLock::new(),
     }))
 }
 
-struct Rendered {
-    entries: Vec<super::Entry>,
-    streams: AgileReference<IDataObject>,
+/// All per-selection data is owned by the active session. Shell objects and
+/// streams can outlive it without retaining the listing or the stream factories.
+pub(super) struct OfferedFiles {
+    selection: Selection,
+    count: usize,
+    streams: OnceLock<Result<AgileReference<IDataObject>>>,
+}
+
+impl OfferedFiles {
+    pub(super) fn new(selection: Selection) -> Self {
+        Self {
+            count: selection.count(),
+            selection,
+            streams: OnceLock::new(),
+        }
+    }
+
+    fn build_streams(
+        &self,
+        session: &Session,
+        stage: &Arc<Staging>,
+    ) -> crate::operations::Result<AgileReference<IDataObject>> {
+        let mut files = Vec::with_capacity(self.count);
+        for (index, (path, size)) in self.selection.entries().enumerate() {
+            // Only live Shell offers/readers keep the worker's request channel open.
+            let stage = Arc::downgrade(stage);
+            let name = path.to_owned();
+            let file = VirtualFile::new(
+                &index.to_string(),
+                Box::new(FactorySource::new(move || {
+                    stage
+                        .upgrade()
+                        .ok_or_else(super::session::cancelled)?
+                        .open(&name, size.is_none())
+                })),
+            )?;
+            files.push(match size {
+                Some(size) => file.with_size(size),
+                None => file,
+            });
+        }
+        let request = TransferRequest::new(files);
+        session.attach(request.cancellation_token())?;
+        let streams = virtual_file_transfer::windows::create_data_object(request)?;
+        Ok(AgileReference::new(&streams)?)
+    }
+
+    fn contents(
+        &self,
+        session: &Session,
+        stage: &Arc<Staging>,
+        format: &FORMATETC,
+    ) -> Result<STGMEDIUM> {
+        let streams = self
+            .streams
+            .get_or_init(|| {
+                self.build_streams(session, stage)
+                    .map_err(|e| Error::new(E_FAIL, e.to_string()))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        unsafe { streams.resolve()?.GetData(format) }
+    }
 }
 
 #[implement(IDataObject)]
 pub(super) struct DeferredFiles {
-    selection: Selection,
     stage: Arc<Staging>,
     descriptors: u16,
     contents: u16,
-    rendered: OnceLock<Result<Rendered>>,
-    count: OnceLock<usize>,
 }
 
 impl DeferredFiles {
@@ -60,44 +111,7 @@ impl DeferredFiles {
         format.is_some_and(|f| f.cfFormat == self.contents || f.cfFormat == self.descriptors)
     }
 
-    fn render(&self) -> crate::operations::Result<Rendered> {
-        let entries = self.selection.entries();
-        let mut files = Vec::with_capacity(entries.len());
-        for (index, entry) in entries.iter().enumerate() {
-            let stage = self.stage.clone();
-            let data = entry.clone();
-            // The crate disallows a file that also names a parent. Use private stream
-            // slots and advertise the validated package names in the Shell descriptors.
-            let file = VirtualFile::new(
-                &index.to_string(),
-                Box::new(FactorySource::new(move || stage.open(&data))),
-            )?;
-            files.push(match entry.bytes {
-                Some(size) => file.with_size(size),
-                None => file,
-            });
-        }
-        let request = TransferRequest::new(files);
-        self.stage
-            .session
-            .upgrade()
-            .ok_or_else(|| Error::from(E_ABORT))?
-            .attach(request.cancellation_token())?;
-        let streams = virtual_file_transfer::windows::create_data_object(request)?;
-        Ok(Rendered {
-            entries,
-            streams: AgileReference::new(&streams)?,
-        })
-    }
-
-    fn rendered(&self) -> Result<&Rendered> {
-        self.rendered
-            .get_or_init(|| self.render().map_err(|e| Error::new(E_FAIL, e.to_string())))
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-
-    fn check(&self, format: &FORMATETC) -> Result<Arc<Session>> {
+    fn check(&self, format: &FORMATETC) -> Result<(Arc<Session>, Arc<OfferedFiles>)> {
         if format.dwAspect != DVASPECT_CONTENT.0 {
             return Err(DV_E_DVASPECT.into());
         }
@@ -114,21 +128,18 @@ impl DeferredFiles {
         if format.tymed & medium.0 as u32 == 0 {
             return Err(DV_E_TYMED.into());
         }
-        if format.cfFormat == self.contents
-            && (format.lindex < -1
-                || (format.lindex > 0
-                    && format.lindex as usize
-                        >= *self.count.get_or_init(|| self.selection.count())))
-        {
-            return Err(DV_E_LINDEX.into());
-        }
         let session = self
             .stage
             .session
             .upgrade()
             .ok_or_else(|| Error::from(E_ABORT))?;
-        session.check_active()?;
-        Ok(session)
+        let files = session.files()?;
+        if format.cfFormat == self.contents
+            && (format.lindex < -1 || (format.lindex >= 0 && format.lindex as usize >= files.count))
+        {
+            return Err(DV_E_LINDEX.into());
+        }
+        Ok((session, files))
     }
 }
 
@@ -136,24 +147,20 @@ impl DeferredFiles {
 impl IDataObject_Impl for DeferredFiles_Impl {
     fn GetData(&self, format: *const FORMATETC) -> Result<STGMEDIUM> {
         let format = unsafe { format.as_ref() }.ok_or(DV_E_FORMATETC)?;
-        let session = self.check(format)?;
-        if format.cfFormat == self.descriptors {
+        let (session, files) = self.check(format)?;
+        let result = if format.cfFormat == self.descriptors {
             self.stage.validate_source(&session)?;
-        }
-        let result = (|| {
-            let rendered = self.rendered()?;
-            let streams = rendered.streams.resolve()?;
-            let medium = unsafe { streams.GetData(format)? };
-            if format.cfFormat == self.descriptors {
-                return directories::name_descriptors(medium, &rendered.entries)
-                    .map_err(|e| Error::new(E_FAIL, e.to_string()));
-            }
-            Ok(medium)
-        })()
-        .map(directories::Medium);
+            directories::descriptors(files.count, files.selection.entries())
+        } else if format.lindex == -1 {
+            return Err(DV_E_LINDEX.into());
+        } else {
+            files
+                .contents(&session, &self.stage, format)
+                .map(directories::Medium)
+        };
         // Rendering and opening the first stream can both overlap cancellation.
         session.check_active()?;
-        Ok(std::mem::take(&mut result?.0))
+        Ok(result?.into_inner())
     }
 
     fn QueryGetData(&self, format: *const FORMATETC) -> HRESULT {

@@ -116,19 +116,20 @@ impl LinuxDrag {
         }
     }
 
-    pub fn begin(&mut self, item: Item) -> Result<Operation> {
+    pub fn begin(&mut self, item: Item, start: impl FnOnce(Operation) -> Result<()>) -> Result<()> {
         let native = self
             .native
             .as_mut()
             .ok_or("No file drag source is available for this window.")?;
+        let (offer, transfer) = Transfer::offer(item);
+        start(Operation::DragOut(transfer))?;
         if !native.begin() {
             return Err(
                 "Could not start a file drag. Hold the primary button and drag again.".into(),
             );
         }
-        let (offer, transfer) = Transfer::offer(item);
         self.offer = Some(offer);
-        Ok(Operation::DragOut(transfer))
+        Ok(())
     }
 
     pub fn poll(&mut self, cancel_pending: impl FnOnce()) -> bool {

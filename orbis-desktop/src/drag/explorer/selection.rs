@@ -1,6 +1,5 @@
-use super::Entry;
 use crate::operations::{ContentListing, ContentPath, Result};
-use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope};
+use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope, extract::extraction_path_key};
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
@@ -50,28 +49,51 @@ impl ExplorerIndex {
             if progress.is_cancelled() {
                 return Err(ExtractError::Cancelled.into());
             }
-            if group.len() < 2 {
-                continue;
+            invalid.record_collisions(group.iter().map(|entry| entry.2));
+        }
+        drop(siblings);
+        // For ASCII paths, ordinal comparison already covers every lowercase
+        // collision. Unicode lowercase can expand a character or change its form.
+        if rows
+            .iter()
+            .any(|row| row.bytes.is_some() && !row.path.is_ascii())
+        {
+            let mut files: Vec<_> = rows
+                .iter()
+                .filter(|row| row.bytes.is_some())
+                .map(|row| (extraction_path_key(&row.path), row))
+                .collect();
+            files.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+            for group in files.chunk_by(|a, b| a.0 == b.0) {
+                if progress.is_cancelled() {
+                    return Err(ExtractError::Cancelled.into());
+                }
+                invalid.record_collisions(group.iter().map(|entry| entry.1));
             }
-            for (scope, errors) in [
-                (ExtractionScope::All, &mut invalid.combined),
-                (ExtractionScope::Metadata, &mut invalid.metadata),
-                (ExtractionScope::Filesystem, &mut invalid.filesystem),
-            ] {
-                let mut rows = group
-                    .iter()
-                    .map(|entry| entry.2)
-                    .filter(|r| includes(scope, r));
-                let Some(mut first) = rows.next() else {
-                    continue;
-                };
+        }
+        Ok(invalid)
+    }
+
+    fn record_collisions<'a>(
+        &mut self,
+        group: impl ExactSizeIterator<Item = &'a ContentPath> + Clone,
+    ) {
+        if group.len() < 2 {
+            return;
+        }
+        for (scope, errors) in [
+            (ExtractionScope::All, &mut self.combined),
+            (ExtractionScope::Metadata, &mut self.metadata),
+            (ExtractionScope::Filesystem, &mut self.filesystem),
+        ] {
+            let mut rows = group.clone().filter(|row| includes(scope, row));
+            if let Some(mut first) = rows.next() {
                 for second in rows {
                     mark_collision(errors, first, second);
                     first = second;
                 }
             }
         }
-        Ok(invalid)
     }
 
     fn check_name(&mut self, row: &ContentPath) {
@@ -116,7 +138,17 @@ fn mark_collision(errors: &mut InvalidRoots, first: &ContentPath, second: &Conte
     let root = if first.path == second.path {
         &first.path
     } else {
-        first.path.rsplit_once('/').map_or("", |(parent, _)| parent)
+        // Lowercase-equivalent files can have differently spelled parents.
+        let common = first
+            .path
+            .bytes()
+            .zip(second.path.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        first.path.as_bytes()[..common]
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or("", |slash| &first.path[..slash])
     };
     if !root.is_empty() {
         errors.insert(root, &reason);
@@ -240,7 +272,7 @@ impl Selection {
         }
     }
 
-    pub(super) fn entries(&self) -> Vec<Entry> {
+    pub(super) fn entries(&self) -> impl Iterator<Item = (&str, Option<u64>)> {
         let rows = &self.listing.items;
         let root = &rows[self.index];
         let start = root.path.rfind('/').map_or(0, |i| i + 1);
@@ -250,11 +282,7 @@ impl Selection {
                     .iter()
                     .filter(|r| includes(self.scope, r)),
             )
-            .map(|row| Entry {
-                name: row.path[start..].replace('/', "\\").into(),
-                bytes: row.bytes,
-            })
-            .collect()
+            .map(move |row| (&row.path[start..], row.bytes))
     }
 }
 
@@ -279,6 +307,38 @@ mod tests {
             let selected = row(path.clone());
             let (root, _) = invalid_root(&selected).unwrap();
             assert_eq!(root, if bytes.is_some() { &path } else { &over });
+        }
+    }
+
+    #[test]
+    fn lowercase_collisions_block_only_selections_extracting_both_files() {
+        use ExtractionScope::{All, Filesystem, Metadata};
+        let rows = [
+            ("pack/İ.bin", Filesystem),
+            ("pack/i\u{307}.bin", Filesystem),
+            ("layers/İ.bin", Metadata),
+            ("layers/i\u{307}.bin", Filesystem),
+            ("tree/İ/data/file", Filesystem),
+            ("tree/i\u{307}/data/file", Filesystem),
+        ]
+        .map(|(path, scope)| ContentPath {
+            path: path.into(),
+            bytes: Some(1),
+            scope,
+        });
+        let index = ExplorerIndex::index(&rows, &SilentProgress).unwrap();
+        for (path, scope) in [("pack", Filesystem), ("layers", All), ("tree", All)] {
+            assert!(index.check(path, scope).is_err());
+        }
+        for (path, scope) in [
+            ("pack/İ.bin", Filesystem),
+            ("pack/i\u{307}.bin", Filesystem),
+            ("layers", Metadata),
+            ("layers", Filesystem),
+            ("tree/İ", All),
+            ("tree/i\u{307}", All),
+        ] {
+            index.check(path, scope).unwrap();
         }
     }
 

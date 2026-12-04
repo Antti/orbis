@@ -101,20 +101,28 @@ impl OrbisApp {
                         #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
                         contents::BrowserAction::Drag(item) => {
                             #[cfg(target_os = "linux")]
-                            let operation = self
-                                .linux_drag
-                                .get_or_insert_with(|| crate::drag::LinuxDrag::attach(frame))
-                                .begin(item);
-                            let start = |op| {
-                                self.native_drag_position = ui.input(|i| i.pointer.interact_pos());
-                                self.start(op);
+                            let result = {
+                                let mut drag = self
+                                    .linux_drag
+                                    .take()
+                                    .unwrap_or_else(|| crate::drag::LinuxDrag::attach(frame));
+                                let result =
+                                    drag.begin(item, |op| self.try_start(op).map_err(Into::into));
+                                self.linux_drag = Some(drag);
+                                result
                             };
-                            #[cfg(target_os = "linux")]
-                            let result = operation.map(start);
                             #[cfg(not(target_os = "linux"))]
-                            let result = crate::drag::begin(frame, item, start);
-                            if let Err(error) = result {
-                                self.local_error("Could not start drag", error.to_string());
+                            let result = crate::drag::begin(frame, item, |op| {
+                                self.try_start(op).map_err(Into::into)
+                            });
+                            match result {
+                                Ok(()) => {
+                                    self.native_drag_position =
+                                        ui.input(|i| i.pointer.interact_pos())
+                                }
+                                Err(error) => {
+                                    self.local_error("Could not start drag", error.to_string())
+                                }
                             }
                         }
                     }
