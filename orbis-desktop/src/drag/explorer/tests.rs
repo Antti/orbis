@@ -616,14 +616,10 @@ fn empty_folder_rechecks_the_selected_package_before_returning_data() {
 #[test]
 fn synchronous_staging_can_be_cancelled_while_get_data_blocks_the_caller() {
     use std::time::Instant;
-    use windows::{
-        Win32::{
-            Foundation::E_ABORT,
-            UI::WindowsAndMessaging::{
-                FindWindowExW, GetWindowThreadProcessId, IDCANCEL, WM_COMMAND,
-            },
-        },
-        core::w,
+    use windows::Win32::{
+        Foundation::E_ABORT,
+        System::Ole::IOleWindow,
+        UI::WindowsAndMessaging::{IDCANCEL, WM_COMMAND},
     };
     struct SlowExtraction(Arc<Session>);
     impl ExtractProgress for SlowExtraction {
@@ -646,49 +642,42 @@ fn synchronous_staging_can_be_cancelled_while_get_data_blocks_the_caller() {
     .unwrap();
     let stage = transfer.stage.path().to_owned();
     let session = transfer.session.clone();
-    let worker = std::thread::spawn(move || transfer.run(&SlowExtraction(session)));
-    // Exercise the actual Shell dialog from a different thread while this STA is
-    // synchronously servicing GetData. Only send Cancel to our own process.
-    let click = std::thread::spawn(|| {
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while Instant::now() < deadline {
-            let mut previous = None;
-            while let Ok(window) =
-                unsafe { FindWindowExW(None, previous, None, w!("Extracting package files")) }
-            {
-                let mut pid = 0;
-                unsafe {
-                    GetWindowThreadProcessId(window, Some(&mut pid));
-                }
-                if pid == std::process::id() {
-                    unsafe {
+    session
+        .dialog_opened
+        .set(|dialog| {
+            // Address this transfer's dialog directly. The Shell controls its caption.
+            let owner = dialog.cast::<IOleWindow>()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(window) = unsafe { owner.GetWindow() }
+                    && !window.is_invalid()
+                {
+                    return unsafe {
                         PostMessageW(
                             Some(window),
                             WM_COMMAND,
                             WPARAM(IDCANCEL.0 as usize),
                             LPARAM(0),
                         )
-                        .unwrap();
-                    }
-                    return true;
+                    };
                 }
-                previous = Some(window);
+                if Instant::now() >= deadline {
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        "Shell did not create a progress window",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
-    });
+        })
+        .unwrap();
+    let worker = std::thread::spawn(move || transfer.run(&SlowExtraction(session)));
     let result = unsafe { object.GetData(&file_contents(0)) }.map(directories::Medium);
-    // Release the offer before assertions so a failed test can still finish the worker.
+    let error = result.err();
     drop(object);
-    assert!(
-        click.join().unwrap(),
-        "could not find the synchronous progress dialog"
-    );
-    assert_eq!(result.err().unwrap().code(), E_ABORT);
-    assert!(
-        crate::operations::Failure::from_error(worker.join().unwrap().unwrap_err().as_ref())
-            .cancelled
-    );
+    let outcome = worker.join().unwrap();
+    let error = error.expect("native Cancel should abort the pending stream");
+    assert_eq!(error.code(), E_ABORT, "{error}");
+    assert!(crate::operations::Failure::from_error(outcome.unwrap_err().as_ref()).cancelled);
     assert!(!stage.exists());
 }

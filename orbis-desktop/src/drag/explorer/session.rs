@@ -85,10 +85,15 @@ impl State {
     }
 }
 
+#[cfg(test)]
+type DialogObserver = fn(&windows::Win32::UI::Shell::IProgressDialog) -> windows::core::Result<()>;
+
 pub(super) struct Session {
     state: Mutex<State>,
     total: AtomicU64,
     processed: AtomicU64,
+    #[cfg(test)]
+    pub(super) dialog_opened: std::sync::OnceLock<DialogObserver>,
 }
 
 impl Session {
@@ -97,6 +102,8 @@ impl Session {
             state: Mutex::new(State::Active(Active::default())),
             total: AtomicU64::new(0),
             processed: AtomicU64::new(0),
+            #[cfg(test)]
+            dialog_opened: Default::default(),
         }
     }
 

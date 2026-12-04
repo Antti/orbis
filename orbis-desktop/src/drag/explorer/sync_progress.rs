@@ -57,7 +57,14 @@ pub(super) fn wait_for_stage(reply: &Receiver<bool>, session: &Session) -> bool 
             return false;
         }
         if ready.is_none() && session.needs_sync_dialog() {
-            dialog.get_or_init(Dialog::show);
+            dialog.get_or_init(|| {
+                let dialog = Dialog::show()?;
+                #[cfg(test)]
+                if let Some(observe) = session.dialog_opened.get() {
+                    observe(&dialog.0)?;
+                }
+                Ok::<_, windows::core::Error>(dialog)
+            });
         }
         if let Some(dialog) = dialog.get() {
             match dialog
