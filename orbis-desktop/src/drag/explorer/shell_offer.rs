@@ -47,13 +47,7 @@ impl IDataObjectAsyncCapability_Impl for ShellOffer_Impl {
         unsafe { self.capability.resolve()?.GetAsyncMode() }
     }
     fn StartOperation(&self, ctx: Ref<'_, IBindCtx>) -> Result<()> {
-        unsafe {
-            self.capability.resolve()?.StartOperation(ctx.as_ref())?;
-        }
-        if let Some(session) = self.session.upgrade() {
-            session.start_async();
-        }
-        Ok(())
+        unsafe { self.capability.resolve()?.StartOperation(ctx.as_ref()) }
     }
     fn InOperation(&self) -> Result<BOOL> {
         unsafe { self.capability.resolve()?.InOperation() }

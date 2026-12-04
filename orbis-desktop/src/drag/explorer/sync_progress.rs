@@ -2,7 +2,12 @@
 //! progress dialog runs its own UI thread, so it can still display progress
 //! and accept Cancel while GetData waits for the extraction worker.
 use super::{Completion, Receiver, RecvTimeoutError, Session};
-use std::{cell::OnceCell, time::Duration};
+use std::{
+    cell::OnceCell,
+    sync::atomic::{AtomicBool, Ordering},
+    thread::{self, ThreadId},
+    time::Duration,
+};
 use windows::{
     Win32::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -10,6 +15,36 @@ use windows::{
     },
     core::{Result, w},
 };
+
+// Only the source thread changes this flag. A stream factory can run in any
+// apartment, including on the source thread after an async drop returns.
+pub(super) struct SourceUi {
+    owner: ThreadId,
+    blocked: AtomicBool,
+}
+
+impl SourceUi {
+    pub(super) fn current() -> Self {
+        Self {
+            owner: thread::current().id(),
+            blocked: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn while_blocked<T>(&self, work: impl FnOnce() -> T) -> T {
+        if thread::current().id() != self.owner || self.blocked.swap(true, Ordering::Release) {
+            return work();
+        }
+        struct Unblock<'a>(&'a AtomicBool);
+        impl Drop for Unblock<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = Unblock(&self.blocked);
+        work()
+    }
+}
 
 struct Dialog(IProgressDialog);
 
@@ -43,8 +78,7 @@ impl Drop for Dialog {
 }
 
 pub(super) fn wait_for_stage(reply: &Receiver<bool>, session: &Session) -> bool {
-    // Quick transfers need no additional window. Async targets leave the main
-    // Orbis progress view available.
+    // Give a quick extraction time to finish before opening a window.
     let mut timeout = Duration::from_millis(400);
     let dialog = OnceCell::new();
     loop {
@@ -56,7 +90,7 @@ pub(super) fn wait_for_stage(reply: &Receiver<bool>, session: &Session) -> bool 
         if session.is_finished() {
             return false;
         }
-        if ready.is_none() && session.needs_sync_dialog() {
+        if ready.is_none() && session.ui.blocked.load(Ordering::Acquire) {
             dialog.get_or_init(|| {
                 let dialog = Dialog::show()?;
                 #[cfg(test)]
@@ -87,5 +121,28 @@ pub(super) fn wait_for_stage(reply: &Receiver<bool>, session: &Session) -> bool 
             return ready;
         }
         timeout = Duration::from_millis(100);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_blocking_the_source_thread_takes_away_the_app_progress_ui() {
+        let ui = SourceUi::current();
+        let check_from_receiver = |expected| {
+            thread::scope(|threads| {
+                threads.spawn(|| {
+                    ui.while_blocked(|| assert_eq!(ui.blocked.load(Ordering::Acquire), expected))
+                });
+            });
+        };
+        check_from_receiver(false);
+        ui.while_blocked(|| {
+            ui.while_blocked(|| check_from_receiver(true));
+            check_from_receiver(true);
+        });
+        check_from_receiver(false);
     }
 }

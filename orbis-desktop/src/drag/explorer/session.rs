@@ -1,6 +1,6 @@
 //! The worker owns the staging directory. A Shell stream leases a file handle
 //! that the session can close even if Explorer retains the COM object.
-use super::Staging;
+use super::{Selection, Staging, data_object::OfferedFiles, sync_progress::SourceUi};
 use crate::operations::{Failure, Outcome, Result};
 use orbis_cli::ExtractError;
 use std::{
@@ -23,9 +23,8 @@ use windows::{
 
 type Handle = Mutex<Option<File>>;
 
-#[derive(Default)]
 struct Active {
-    asynchronous: bool,
+    files: Arc<OfferedFiles>,
     streams: Option<CancellationToken>,
     readers: Vec<Weak<Handle>>,
 }
@@ -77,7 +76,15 @@ enum State {
 }
 
 impl State {
-    fn active(&mut self) -> io::Result<&mut Active> {
+    fn active(&self) -> windows::core::Result<&Active> {
+        match self {
+            Self::Active(active) => Ok(active),
+            Self::Finished(Completion::Failed(error)) => Err(error.clone()),
+            Self::Finished(_) => Err(E_ABORT.into()),
+        }
+    }
+
+    fn active_mut(&mut self) -> io::Result<&mut Active> {
         match self {
             Self::Active(active) => Ok(active),
             Self::Finished(_) => Err(cancelled()),
@@ -90,6 +97,7 @@ type DialogObserver = fn(&windows::Win32::UI::Shell::IProgressDialog) -> windows
 
 pub(super) struct Session {
     state: Mutex<State>,
+    pub(super) ui: SourceUi,
     total: AtomicU64,
     processed: AtomicU64,
     #[cfg(test)]
@@ -97,9 +105,14 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(selection: Selection) -> Self {
         Self {
-            state: Mutex::new(State::Active(Active::default())),
+            state: Mutex::new(State::Active(Active {
+                files: Arc::new(OfferedFiles::new(selection)),
+                streams: None,
+                readers: Vec::new(),
+            })),
+            ui: SourceUi::current(),
             total: AtomicU64::new(0),
             processed: AtomicU64::new(0),
             #[cfg(test)]
@@ -108,25 +121,15 @@ impl Session {
     }
 
     pub(super) fn check_active(&self) -> windows::core::Result<()> {
-        match &*self.state.lock().unwrap() {
-            State::Active(_) => Ok(()),
-            State::Finished(Completion::Failed(error)) => Err(error.clone()),
-            State::Finished(_) => Err(E_ABORT.into()),
-        }
+        self.state.lock().unwrap().active().map(|_| ())
     }
 
     pub(super) fn is_finished(&self) -> bool {
         matches!(*self.state.lock().unwrap(), State::Finished(_))
     }
 
-    pub(super) fn start_async(&self) {
-        if let State::Active(active) = &mut *self.state.lock().unwrap() {
-            active.asynchronous = true;
-        }
-    }
-
-    pub(super) fn needs_sync_dialog(&self) -> bool {
-        matches!(&*self.state.lock().unwrap(), State::Active(active) if !active.asynchronous)
+    pub(super) fn files(&self) -> windows::core::Result<Arc<OfferedFiles>> {
+        Ok(self.state.lock().unwrap().active()?.files.clone())
     }
 
     pub(super) fn finish(&self, completion: Completion) -> Completion {
@@ -143,6 +146,9 @@ impl Session {
             for reader in active.readers.into_iter().filter_map(|r| r.upgrade()) {
                 reader.lock().unwrap().take();
             }
+            // Releasing the cached COM object can call back into the apartment.
+            drop(state);
+            drop(active.files);
         }
         completion
     }
@@ -165,13 +171,13 @@ impl Session {
 
     pub(super) fn attach(&self, token: CancellationToken) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        state.active()?.streams = Some(token);
+        state.active_mut()?.streams = Some(token);
         Ok(())
     }
 
     pub(super) fn open(&self, path: &Path, stage: Arc<Staging>) -> io::Result<SourceReader> {
         let mut state = self.state.lock().unwrap();
-        let active = state.active()?;
+        let active = state.active_mut()?;
         let file = Arc::new(Mutex::new(Some(File::open(path)?)));
         active.readers.retain(|r| r.strong_count() > 0);
         active.readers.push(Arc::downgrade(&file));

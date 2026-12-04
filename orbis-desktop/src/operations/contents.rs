@@ -117,14 +117,14 @@ impl PackageContents {
         let metadata: HashMap<_, _> = items
             .iter()
             .enumerate()
-            .map(|(i, entry)| (entry.path.to_lowercase(), i))
+            .map(|(i, entry)| (orbis_cli::extract::extraction_path_key(&entry.path), i))
             .collect();
         for file in files {
             if progress.is_cancelled() {
                 return Err(ExtractError::Cancelled.into());
             }
             let Some(path) = file.path else { continue };
-            if let Some(&index) = metadata.get(&path.to_lowercase()) {
+            if let Some(&index) = metadata.get(&orbis_cli::extract::extraction_path_key(&path)) {
                 let entry = &mut items[index];
                 if entry.path == path && entry.bytes.is_none() && file.is_directory {
                     entry.scope = ExtractionScope::All;

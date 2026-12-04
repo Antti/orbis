@@ -179,20 +179,27 @@ impl OrbisApp {
         if self.job.is_some() {
             return;
         }
+        if let Err(error) = self.try_start(operation) {
+            self.local_error("Could not start the operation", error.to_string());
+        }
+    }
+
+    fn try_start(&mut self, operation: Operation) -> std::io::Result<()> {
+        if self.job.is_some() {
+            return Err(std::io::Error::other("Another operation is running"));
+        }
         if matches!(operation, Operation::Verify { .. }) {
             self.verification = None;
         }
         self.notice = None;
         self.warnings = Details::default();
-        match Job::start(operation, self.ctx.clone()) {
-            Ok(job) => self.job = Some(job),
-            Err(e) => {
-                self.pending_passcode = None;
-                self.refreshing_package = false;
-                self.local_error("Could not start the operation", e.to_string());
-            }
-        }
         self.ctx.request_repaint();
+        let job = Job::start(operation, self.ctx.clone()).inspect_err(|_| {
+            self.pending_passcode = None;
+            self.refreshing_package = false;
+        })?;
+        self.job = Some(job);
+        Ok(())
     }
 
     fn local_error(&mut self, title: &str, details: String) {

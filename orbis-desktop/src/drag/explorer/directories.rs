@@ -1,25 +1,28 @@
-//! Add Explorer's directory attributes to the virtual file transfer. The Shell
-//! owns the descriptor table and delegates indexed FileContents to the crate.
-use super::Entry;
-use crate::operations::Result;
+//! Write FILEGROUPDESCRIPTORW directly into the storage transferred to the Shell.
 use windows::{
     Win32::{
+        Foundation::{E_FAIL, E_OUTOFMEMORY, HGLOBAL},
         Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
         System::{
-            Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL},
+            Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL},
             DataExchange::RegisterClipboardFormatW,
-            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+            Memory::{
+                GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+            },
             Ole::ReleaseStgMedium,
         },
-        UI::Shell::{CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_PROGRESSUI, FILEDESCRIPTORW},
+        UI::Shell::{
+            CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE,
+            FILEDESCRIPTORW,
+        },
     },
-    core::Error,
+    core::{Error, Result},
 };
 
 pub(super) fn descriptor_format() -> Result<FORMATETC> {
     let format = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) };
     if format == 0 {
-        return Err(Error::from_thread().into());
+        return Err(Error::from_thread());
     }
     Ok(FORMATETC {
         cfFormat: format as u16,
@@ -39,65 +42,108 @@ impl Drop for Medium {
 }
 
 impl Medium {
-    pub(super) fn with_descriptors<T>(
+    pub(super) fn into_inner(mut self) -> STGMEDIUM {
+        std::mem::take(&mut self.0)
+    }
+
+    fn with_table<T>(
         &mut self,
-        f: impl FnOnce(&mut [FILEDESCRIPTORW]) -> Result<T>,
+        f: impl FnOnce(&mut u32, &mut [FILEDESCRIPTORW]) -> Result<T>,
     ) -> Result<T> {
         if self.0.tymed != TYMED_HGLOBAL.0 as u32 {
-            return Err("Expected a file descriptor table".into());
+            return Err(Error::new(E_FAIL, "Expected a descriptor table"));
         }
         let memory = unsafe { self.0.u.hGlobal };
         let size = unsafe { GlobalSize(memory) };
         if size < size_of::<u32>() {
-            return Err("Missing file descriptor count".into());
+            return Err(Error::new(E_FAIL, "Missing descriptor count"));
         }
         let header = unsafe { GlobalLock(memory) }.cast::<u32>();
         if header.is_null() {
-            return Err(Error::from_thread().into());
+            return Err(Error::from_thread());
         }
-        let count = unsafe { header.read() } as usize;
-        let result = if count <= (size - size_of::<u32>()) / size_of::<FILEDESCRIPTORW>() {
-            // FILEGROUPDESCRIPTORW has a UINT count followed by packed records.
-            let rows = unsafe { std::slice::from_raw_parts_mut(header.add(1).cast(), count) };
-            f(rows)
-        } else {
-            Err("Truncated file descriptor table".into())
-        };
+        struct Unlock(HGLOBAL);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = GlobalUnlock(self.0);
+                }
+            }
+        }
+        let _unlock = Unlock(memory);
+        let capacity = (size - size_of::<u32>()) / size_of::<FILEDESCRIPTORW>();
+        // A UINT count followed by packed records in exclusively owned, initialized storage.
         unsafe {
-            let _ = GlobalUnlock(memory);
+            f(
+                &mut *header,
+                std::slice::from_raw_parts_mut(header.add(1).cast(), capacity),
+            )
         }
-        result
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_descriptors<T>(
+        &mut self,
+        f: impl FnOnce(&mut [FILEDESCRIPTORW]) -> Result<T>,
+    ) -> Result<T> {
+        self.with_table(|count, rows| {
+            f(rows
+                .get_mut(..*count as usize)
+                .ok_or_else(|| Error::new(E_FAIL, "Truncated descriptor table"))?)
+        })
     }
 }
 
-pub(super) fn name_descriptors(medium: STGMEDIUM, entries: &[Entry]) -> Result<STGMEDIUM> {
-    let mut group = Medium(medium);
-    group.with_descriptors(|rows| {
-        if rows.len() != entries.len() {
-            return Err("Mismatched stream and descriptor counts".into());
-        }
-        for (row, entry) in rows.iter_mut().zip(entries) {
+pub(super) fn descriptors<'a>(
+    count: usize,
+    mut entries: impl Iterator<Item = (&'a str, Option<u64>)>,
+) -> Result<Medium> {
+    let count = u32::try_from(count).map_err(|_| Error::from(E_OUTOFMEMORY))?;
+    let size = (count as usize)
+        .checked_mul(size_of::<FILEDESCRIPTORW>())
+        .and_then(|bytes| bytes.checked_add(size_of::<u32>()))
+        .ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size)? };
+    let mut medium = Medium(STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as u32,
+        u: STGMEDIUM_0 { hGlobal: memory },
+        ..Default::default()
+    });
+    medium.with_table(|header, rows| {
+        *header = count;
+        for row in &mut rows[..count as usize] {
+            let (path, size) = entries
+                .next()
+                .ok_or_else(|| Error::new(E_FAIL, "Missing descriptor entry"))?;
             let mut name = [0u16; 260];
-            for (i, unit) in entry.name.encode_utf16().enumerate() {
-                if i >= name.len() - 1 {
-                    return Err(format!(
-                        "File Explorer's 259-character virtual path limit was exceeded: {}",
-                        entry.name
+            for (i, unit) in path.encode_utf16().enumerate() {
+                let slot = name[..259].get_mut(i).ok_or_else(|| {
+                    Error::new(
+                        E_FAIL,
+                        format!("File Explorer path exceeds 259 UTF-16 units: {path}"),
                     )
-                    .into());
-                }
-                name[i] = unit;
+                })?;
+                *slot = if unit == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    unit
+                };
             }
             row.cFileName = name;
-            row.dwFlags |= (FD_ATTRIBUTES.0 | FD_PROGRESSUI.0) as u32;
-            row.dwFileAttributes = if entry.bytes.is_none() {
-                FILE_ATTRIBUTE_DIRECTORY.0
+            row.dwFlags = (FD_ATTRIBUTES.0 | FD_PROGRESSUI.0 | FD_UNICODE.0) as u32;
+            if let Some(bytes) = size {
+                row.dwFlags |= FD_FILESIZE.0 as u32;
+                row.dwFileAttributes = FILE_ATTRIBUTE_NORMAL.0;
+                row.nFileSizeHigh = (bytes >> 32) as u32;
+                row.nFileSizeLow = bytes as u32;
             } else {
-                FILE_ATTRIBUTE_NORMAL.0
-            };
+                row.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY.0;
+            }
+        }
+        if entries.next().is_some() {
+            return Err(Error::new(E_FAIL, "Extra descriptor entry"));
         }
         Ok(())
     })?;
-    // Transfer the allocated HGLOBAL to the receiver, which calls ReleaseStgMedium.
-    Ok(std::mem::take(&mut group.0))
+    Ok(medium)
 }
