@@ -61,6 +61,10 @@ fn file_contents(index: i32) -> FORMATETC {
     }
 }
 
+fn prepare_offer(item: Item) -> Result<(IDataObject, Transfer)> {
+    super::prepare_offer(item, sync_progress::SourceUi::current())
+}
+
 fn descriptors(object: &IDataObject) -> Vec<(String, bool)> {
     let format = directories::descriptor_format().unwrap();
     let mut group = directories::Medium(unsafe { object.GetData(&format).unwrap() });
@@ -635,12 +639,39 @@ fn empty_folder_rechecks_the_selected_package_before_returning_data() {
 
 #[test]
 fn async_target_requesting_a_stream_on_the_source_thread_can_cancel_staging() {
+    struct Cancel;
+    impl sync_progress::ProgressWindow for Cancel {
+        fn update(&self, _: u64, _: u64) -> windows::core::Result<bool> {
+            Ok(true)
+        }
+    }
+    let (error, worker_error) = request_blocking_stream(|| Ok(Box::new(Cancel)));
+    assert_eq!(error.code(), windows::Win32::Foundation::E_ABORT);
+    assert!(operations::Failure::from_error(worker_error.as_ref()).cancelled);
+}
+
+#[test]
+fn unavailable_progress_window_fails_the_blocked_stream_and_cleans_staging() {
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    let (error, worker_error) = request_blocking_stream(|| Err(E_OUTOFMEMORY.into()));
+    assert_eq!(error.code(), E_OUTOFMEMORY);
+    assert_eq!(
+        worker_error
+            .downcast::<windows::core::Error>()
+            .unwrap()
+            .code(),
+        E_OUTOFMEMORY
+    );
+}
+
+fn request_blocking_stream(
+    open: sync_progress::OpenProgress,
+) -> (
+    windows::core::Error,
+    Box<dyn std::error::Error + Send + Sync>,
+) {
     use std::time::Instant;
-    use windows::Win32::{
-        Foundation::E_ABORT,
-        System::Ole::IOleWindow,
-        UI::WindowsAndMessaging::{IDCANCEL, WM_COMMAND},
-    };
+    use windows::Win32::Foundation::E_ABORT;
     struct SlowExtraction(Arc<Session>);
     impl ExtractProgress for SlowExtraction {
         fn phase(&self, name: &str) {
@@ -654,43 +685,15 @@ fn async_target_requesting_a_stream_on_the_source_thread_can_cancel_staging() {
     }
     let _ole = OleApartment::enter().unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let (object, transfer) = prepare_offer(select(
+    let item = select(
         &listing(temp.path()),
         "sce_sys/payload.txt",
         ExtractionScope::Filesystem,
-    ))
-    .unwrap();
+    );
+    let (object, transfer) =
+        super::prepare_offer(item, sync_progress::SourceUi::with_progress(open)).unwrap();
     let stage = transfer.stage.path().to_owned();
     let session = transfer.session.clone();
-    session
-        .dialog_opened
-        .set(|dialog| {
-            // Address this transfer's dialog directly. The Shell controls its caption.
-            let owner = dialog.cast::<IOleWindow>()?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Ok(window) = unsafe { owner.GetWindow() }
-                    && !window.is_invalid()
-                {
-                    return unsafe {
-                        PostMessageW(
-                            Some(window),
-                            WM_COMMAND,
-                            WPARAM(IDCANCEL.0 as usize),
-                            LPARAM(0),
-                        )
-                    };
-                }
-                if Instant::now() >= deadline {
-                    return Err(windows::core::Error::new(
-                        windows::Win32::Foundation::E_FAIL,
-                        "Shell did not create a progress window",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        })
-        .unwrap();
     let worker = std::thread::spawn(move || transfer.run(&SlowExtraction(session)));
     let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
     unsafe {
@@ -702,10 +705,11 @@ fn async_target_requesting_a_stream_on_the_source_thread_can_cancel_staging() {
     unsafe { capability.EndOperation(E_ABORT, None, 0).unwrap() };
     drop(object);
     let outcome = worker.join().unwrap();
-    let error = error.expect("native Cancel should abort the pending stream");
-    assert_eq!(error.code(), E_ABORT, "{error}");
-    assert!(crate::operations::Failure::from_error(outcome.unwrap_err().as_ref()).cancelled);
     assert!(!stage.exists());
+    (
+        error.expect("the pending stream should fail"),
+        outcome.unwrap_err(),
+    )
 }
 
 #[test]

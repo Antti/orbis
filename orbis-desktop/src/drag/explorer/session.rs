@@ -92,31 +92,24 @@ impl State {
     }
 }
 
-#[cfg(test)]
-type DialogObserver = fn(&windows::Win32::UI::Shell::IProgressDialog) -> windows::core::Result<()>;
-
 pub(super) struct Session {
     state: Mutex<State>,
     pub(super) ui: SourceUi,
     total: AtomicU64,
     processed: AtomicU64,
-    #[cfg(test)]
-    pub(super) dialog_opened: std::sync::OnceLock<DialogObserver>,
 }
 
 impl Session {
-    pub(super) fn new(selection: Selection) -> Self {
+    pub(super) fn new(selection: Selection, ui: SourceUi) -> Self {
         Self {
             state: Mutex::new(State::Active(Active {
                 files: Arc::new(OfferedFiles::new(selection)),
                 streams: None,
                 readers: Vec::new(),
             })),
-            ui: SourceUi::current(),
+            ui,
             total: AtomicU64::new(0),
             processed: AtomicU64::new(0),
-            #[cfg(test)]
-            dialog_opened: Default::default(),
         }
     }
 

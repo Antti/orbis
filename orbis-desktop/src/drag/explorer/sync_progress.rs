@@ -3,7 +3,6 @@
 //! and accept Cancel while GetData waits for the extraction worker.
 use super::{Completion, Receiver, RecvTimeoutError, Session};
 use std::{
-    cell::OnceCell,
     sync::atomic::{AtomicBool, Ordering},
     thread::{self, ThreadId},
     time::Duration,
@@ -21,13 +20,25 @@ use windows::{
 pub(super) struct SourceUi {
     owner: ThreadId,
     blocked: AtomicBool,
+    open_progress: OpenProgress,
 }
+
+pub(super) trait ProgressWindow {
+    fn update(&self, done: u64, total: u64) -> Result<bool>;
+}
+
+pub(super) type OpenProgress = fn() -> Result<Box<dyn ProgressWindow>>;
 
 impl SourceUi {
     pub(super) fn current() -> Self {
+        Self::with_progress(|| Ok(Box::new(Dialog::show()?)))
+    }
+
+    pub(super) fn with_progress(open_progress: OpenProgress) -> Self {
         Self {
             owner: thread::current().id(),
             blocked: AtomicBool::new(false),
+            open_progress,
         }
     }
 
@@ -54,14 +65,18 @@ impl Dialog {
             let dialog: IProgressDialog =
                 CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER)?;
             dialog.SetTitle(w!("Extracting package files"))?;
-            dialog.SetLine(1, w!("Preparing files for File Explorer"), false, None)?;
             dialog.StartProgressDialog(None, None, PROGDLG_NOTIME, None)?;
-            Ok(Self(dialog))
+            let window = Self(dialog);
+            window
+                .0
+                .SetLine(1, w!("Preparing files for File Explorer"), false, None)?;
+            Ok(window)
         }
     }
+}
 
-    fn update(&self, session: &Session) -> Result<bool> {
-        let (done, total) = session.bytes();
+impl ProgressWindow for Dialog {
+    fn update(&self, done: u64, total: u64) -> Result<bool> {
         unsafe {
             if total != 0 {
                 self.0.SetProgress64(done, total)?;
@@ -80,7 +95,7 @@ impl Drop for Dialog {
 pub(super) fn wait_for_stage(reply: &Receiver<bool>, session: &Session) -> bool {
     // Give a quick extraction time to finish before opening a window.
     let mut timeout = Duration::from_millis(400);
-    let dialog = OnceCell::new();
+    let mut window = None;
     loop {
         let ready = match reply.recv_timeout(timeout) {
             Ok(ready) => Some(ready),
@@ -90,22 +105,21 @@ pub(super) fn wait_for_stage(reply: &Receiver<bool>, session: &Session) -> bool 
         if session.is_finished() {
             return false;
         }
-        if ready.is_none() && session.ui.blocked.load(Ordering::Acquire) {
-            dialog.get_or_init(|| {
-                let dialog = Dialog::show()?;
-                #[cfg(test)]
-                if let Some(observe) = session.dialog_opened.get() {
-                    observe(&dialog.0)?;
+        if window.is_none() && ready.is_none() && session.ui.blocked.load(Ordering::Acquire) {
+            match (session.ui.open_progress)() {
+                Ok(opened) => window = Some(opened),
+                Err(error) => {
+                    session.finish(Completion::Failed(windows::core::Error::new(
+                        error.code(),
+                        format!("Could not open the File Explorer progress window: {error}"),
+                    )));
+                    return false;
                 }
-                Ok::<_, windows::core::Error>(dialog)
-            });
+            }
         }
-        if let Some(dialog) = dialog.get() {
-            match dialog
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|d| d.update(session))
-            {
+        if let Some(window) = &window {
+            let (done, total) = session.bytes();
+            match window.update(done, total) {
                 Ok(false) => {}
                 Ok(true) => {
                     session.finish(Completion::Cancelled);
@@ -127,6 +141,52 @@ pub(super) fn wait_for_stage(reply: &Receiver<bool>, session: &Session) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "opens a Shell progress window on an interactive Windows desktop"]
+    fn shell_progress_window_reports_its_cancel_button() {
+        use std::time::Instant;
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, WPARAM},
+                System::Ole::IOleWindow,
+                UI::WindowsAndMessaging::{IDCANCEL, PostMessageW, WM_COMMAND},
+            },
+            core::Interface,
+        };
+        let _ole = super::super::OleApartment::enter().unwrap();
+        let dialog = Dialog::show().unwrap();
+        let owner = dialog.0.cast::<IOleWindow>().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let window = loop {
+            if let Ok(window) = unsafe { owner.GetWindow() }
+                && !window.is_invalid()
+            {
+                break window;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Shell did not create a progress window"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        unsafe {
+            PostMessageW(
+                Some(window),
+                WM_COMMAND,
+                WPARAM(IDCANCEL.0 as usize),
+                LPARAM(0),
+            )
+            .unwrap();
+        }
+        while !dialog.update(1, 2).unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "Shell did not report cancellation"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn only_blocking_the_source_thread_takes_away_the_app_progress_ui() {
