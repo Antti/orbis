@@ -1,11 +1,11 @@
 //! Advertise the two Shell formats immediately. Render the selected subtree when a receiver asks for data.
 use super::{Selection, Staging, directories};
 use std::sync::{Arc, OnceLock};
-use virtual_file_transfer::{CancellationToken, FactorySource, TransferRequest, VirtualFile};
+use virtual_file_transfer::{FactorySource, TransferRequest, VirtualFile};
 use windows::{
     Win32::{
         Foundation::{
-            DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_FAIL, E_NOTIMPL,
+            DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_ABORT, E_FAIL, E_NOTIMPL,
             OLE_E_ADVISENOTSUPPORTED, S_OK,
         },
         System::{
@@ -16,32 +16,28 @@ use windows::{
             },
             DataExchange::RegisterClipboardFormatW,
         },
-        UI::Shell::{CFSTR_FILECONTENTS, SHCreateDataObject, SHCreateStdEnumFmtEtc},
+        UI::Shell::{CFSTR_FILECONTENTS, SHCreateStdEnumFmtEtc},
     },
-    core::{AgileReference, BOOL, Error, HRESULT, Ref, Result, implement},
+    core::{AgileReference, BOOL, ComObject, Error, HRESULT, Ref, Result, implement},
 };
 
 pub(super) fn offer(
     selection: Selection,
     stage: Arc<Staging>,
-    cancel: Arc<OnceLock<CancellationToken>>,
-) -> crate::operations::Result<IDataObject> {
+) -> crate::operations::Result<ComObject<DeferredFiles>> {
     let descriptors = directories::descriptor_format()?.cfFormat;
     let contents = unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16;
     if contents == 0 {
         return Err(Error::from_thread().into());
     }
-    let deferred: IDataObject = DeferredFiles {
+    Ok(ComObject::new(DeferredFiles {
         selection,
         stage,
-        cancel,
+        count: OnceLock::new(),
         descriptors,
         contents,
         rendered: OnceLock::new(),
-    }
-    .into();
-    // The Shell supplies drop effects, drag-image formats and async capability.
-    Ok(unsafe { SHCreateDataObject(None, None, &deferred)? })
+    }))
 }
 
 struct Rendered {
@@ -50,16 +46,20 @@ struct Rendered {
 }
 
 #[implement(IDataObject)]
-struct DeferredFiles {
+pub(super) struct DeferredFiles {
     selection: Selection,
     stage: Arc<Staging>,
-    cancel: Arc<OnceLock<CancellationToken>>,
     descriptors: u16,
     contents: u16,
     rendered: OnceLock<Result<Rendered>>,
+    count: OnceLock<usize>,
 }
 
 impl DeferredFiles {
+    pub(super) fn owns(&self, format: Option<&FORMATETC>) -> bool {
+        format.is_some_and(|f| f.cfFormat == self.contents || f.cfFormat == self.descriptors)
+    }
+
     fn render(&self) -> crate::operations::Result<Rendered> {
         let entries = self.selection.entries();
         let mut files = Vec::with_capacity(entries.len());
@@ -78,7 +78,11 @@ impl DeferredFiles {
             });
         }
         let request = TransferRequest::new(files);
-        let _ = self.cancel.set(request.cancellation_token());
+        self.stage
+            .session
+            .upgrade()
+            .ok_or_else(|| Error::from(E_ABORT))?
+            .attach(request.cancellation_token())?;
         let streams = virtual_file_transfer::windows::create_data_object(request)?;
         Ok(Rendered {
             entries,
@@ -103,17 +107,32 @@ impl DeferredFiles {
             }
             TYMED_HGLOBAL
         } else if format.cfFormat == self.contents {
-            if format.lindex < -1
-                || (format.lindex > 0 && format.lindex as usize >= self.rendered()?.entries.len())
-            {
-                return Err(DV_E_LINDEX.into());
-            }
             TYMED_ISTREAM
         } else {
             return Err(DV_E_FORMATETC.into());
         };
         if format.tymed & medium.0 as u32 == 0 {
             return Err(DV_E_TYMED.into());
+        }
+        if format.cfFormat == self.contents
+            && (format.lindex < -1
+                || (format.lindex > 0
+                    && format.lindex as usize
+                        >= *self.count.get_or_init(|| self.selection.count())))
+        {
+            return Err(DV_E_LINDEX.into());
+        }
+        self.check_active()
+    }
+
+    fn check_active(&self) -> Result<()> {
+        if self
+            .stage
+            .session
+            .upgrade()
+            .is_none_or(|s| s.is_cancelled())
+        {
+            return Err(E_ABORT.into());
         }
         Ok(())
     }
@@ -124,14 +143,20 @@ impl IDataObject_Impl for DeferredFiles_Impl {
     fn GetData(&self, format: *const FORMATETC) -> Result<STGMEDIUM> {
         let format = unsafe { format.as_ref() }.ok_or(DV_E_FORMATETC)?;
         self.check(format)?;
-        let rendered = self.rendered()?;
-        let streams = rendered.streams.resolve()?;
-        let medium = unsafe { streams.GetData(format)? };
-        if format.cfFormat == self.descriptors {
-            return directories::name_descriptors(medium, &rendered.entries)
-                .map_err(|e| Error::new(E_FAIL, e.to_string()));
-        }
-        Ok(medium)
+        let result = (|| {
+            let rendered = self.rendered()?;
+            let streams = rendered.streams.resolve()?;
+            let medium = unsafe { streams.GetData(format)? };
+            if format.cfFormat == self.descriptors {
+                return directories::name_descriptors(medium, &rendered.entries)
+                    .map_err(|e| Error::new(E_FAIL, e.to_string()));
+            }
+            Ok(medium)
+        })()
+        .map(directories::Medium);
+        // Rendering and opening the first stream can both overlap cancellation.
+        self.check_active()?;
+        Ok(std::mem::take(&mut result?.0))
     }
 
     fn QueryGetData(&self, format: *const FORMATETC) -> HRESULT {

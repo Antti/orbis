@@ -20,7 +20,7 @@ pub const HINT: &str = "Drag to your file manager to extract";
 #[cfg(windows)]
 mod explorer;
 #[cfg(windows)]
-pub(crate) use explorer::InvalidDragNames;
+pub(crate) use explorer::ExplorerIndex;
 #[cfg(windows)]
 pub use explorer::{Transfer, begin};
 
