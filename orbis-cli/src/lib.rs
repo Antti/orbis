@@ -165,6 +165,16 @@ impl SelectedPackageFile {
     /// # Safety
     /// As with [`inspect_pkg`], the file must remain unchanged while the mapping is in use.
     pub unsafe fn inspect(&self) -> Result<MappedPackage, SelectedPackageError> {
+        let current = self.checked_file()?;
+        unsafe { map_pkg(&current) }.map_err(SelectedPackageError::from)
+    }
+
+    /// Checks the selection without mapping or parsing the package contents.
+    pub fn validate(&self) -> Result<(), SelectedPackageError> {
+        self.checked_file().map(drop)
+    }
+
+    fn checked_file(&self) -> Result<std::fs::File, SelectedPackageError> {
         let current = cap_std::fs::File::from_std(open_regular(&self.path)?);
         let same = fs_output::file_identity(&self.file).context(MetadataSnafu)?
             == fs_output::file_identity(&current).context(MetadataSnafu)?;
@@ -175,6 +185,6 @@ impl SelectedPackageFile {
                 && self.modified == metadata.modified().context(MetadataSnafu)?,
             PackageChangedSnafu
         );
-        unsafe { map_pkg(&current) }.map_err(SelectedPackageError::from)
+        Ok(current)
     }
 }

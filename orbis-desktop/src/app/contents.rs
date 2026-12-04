@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 pub(super) enum BrowserAction {
     Stay,
     Back,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Drag(crate::drag::Item),
 }
 
@@ -26,7 +26,7 @@ impl ContentsBrowser {
     pub(super) fn new(contents: PackageContents) -> Self {
         Self {
             scope: ExtractionScope::All,
-            matches: (0..contents.items.len()).collect(),
+            matches: (0..contents.listing.items.len()).collect(),
             contents,
             query: String::new(),
             selected: BTreeSet::new(),
@@ -36,23 +36,25 @@ impl ContentsBrowser {
     fn filter(&mut self) {
         let query = self.query.trim().to_lowercase();
         self.matches.clear();
-        self.matches.extend(
-            self.contents
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(i, item)| {
-                    let visible = self.scope == ExtractionScope::All
-                        || item.scope == ExtractionScope::All
-                        || self.scope == item.scope;
-                    (visible && (query.is_empty() || item.path.to_lowercase().contains(&query)))
-                        .then_some(i)
-                }),
-        );
+        self.matches
+            .extend(
+                self.contents
+                    .listing
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| {
+                        let visible = self.scope == ExtractionScope::All
+                            || item.scope == ExtractionScope::All
+                            || self.scope == item.scope;
+                        (visible && (query.is_empty() || item.path.to_lowercase().contains(&query)))
+                            .then_some(i)
+                    }),
+            );
     }
 
     fn set_selected(&mut self, index: usize, checked: bool) {
-        let item = &self.contents.items[index];
+        let item = &self.contents.listing.items[index];
         if checked {
             if item.bytes.is_none() {
                 let prefix = format!("{}/", item.path);
@@ -155,7 +157,7 @@ impl ContentsBrowser {
             self.filter();
         }
         if self.matches.is_empty() {
-            ui.label(if self.contents.items.is_empty() {
+            ui.label(if self.contents.listing.items.is_empty() {
                 "This package has no listed paths."
             } else {
                 "No matching paths."
@@ -167,13 +169,13 @@ impl ContentsBrowser {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         let height = ui.spacing().interact_size.y;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let mut dragged = None;
         scroll.show_rows(ui, height, self.matches.len(), |ui, range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for row in range {
                 let index = self.matches[row];
-                let item = &self.contents.items[index];
+                let item = &self.contents.listing.items[index];
                 let inherited = item
                     .path
                     .match_indices('/')
@@ -209,7 +211,7 @@ impl ContentsBrowser {
                                         } else {
                                             "Included with the selected folder"
                                         });
-                                    #[cfg(target_os = "macos")]
+                                    #[cfg(any(target_os = "macos", windows))]
                                     if ui.is_enabled() && !needs_layer {
                                         let drag = if inherited {
                                             // A checked parent disables this checkbox, but its child can still be dragged.
@@ -217,13 +219,13 @@ impl ContentsBrowser {
                                         } else {
                                             response.interact(egui::Sense::drag())
                                         };
-                                        let drag = drag.on_hover_text(format!("{}\nDrag to Finder to extract", item.path))
+                                        let drag = drag.on_hover_text(format!("{}\n{}", item.path, crate::drag::HINT))
                                             .on_hover_cursor(egui::CursorIcon::Grab);
                                         if drag.drag_started_by(egui::PointerButton::Primary) {
                                             dragged = Some(index);
                                         }
                                     }
-                                    #[cfg(not(target_os = "macos"))]
+                                    #[cfg(not(any(target_os = "macos", windows)))]
                                     let response = response.on_hover_text(&item.path);
                                     response.changed()
                                 },
@@ -245,19 +247,13 @@ impl ContentsBrowser {
                 }
             }
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(index) = dragged {
-            let item = &self.contents.items[index];
-            return BrowserAction::Drag(crate::drag::Item {
-                package: self.contents.package.clone(),
-                path: item.path.clone(),
-                directory: item.bytes.is_none(),
-                scope: if self.scope == ExtractionScope::All {
-                    item.scope
-                } else {
-                    self.scope
-                },
-            });
+            return BrowserAction::Drag(crate::drag::Item::from_row(
+                &self.contents,
+                index,
+                self.scope,
+            ));
         }
         BrowserAction::Stay
     }
@@ -294,7 +290,7 @@ mod tests {
         app
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn dragging_a_row_exports_that_path_without_toggling_the_checkbox() {
         let temp = tempfile::tempdir().unwrap();
@@ -308,7 +304,7 @@ mod tests {
         assert!(browser.selected.is_empty());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn dragging_a_child_preserves_the_checked_parent() {
         let temp = tempfile::tempdir().unwrap();
@@ -323,7 +319,7 @@ mod tests {
         assert_eq!(browser.selected, BTreeSet::from(["sce_sys".to_owned()]));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn drag_row(browser: &mut ContentsBrowser, name: &str) -> crate::drag::Item {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -473,7 +469,10 @@ mod tests {
         browser.query = "HELLO".into();
         browser.filter();
         assert_eq!(browser.matches.len(), 1);
-        assert_eq!(browser.contents.items[browser.matches[0]].bytes, Some(5));
+        assert_eq!(
+            browser.contents.listing.items[browser.matches[0]].bytes,
+            Some(5)
+        );
 
         let extract = || operations::run(extraction(&app, &output).unwrap(), &SilentProgress);
         assert!(matches!(
