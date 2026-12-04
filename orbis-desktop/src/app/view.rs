@@ -98,11 +98,24 @@ impl OrbisApp {
                     match action {
                         contents::BrowserAction::Stay => {}
                         contents::BrowserAction::Back => self.contents = None,
-                        #[cfg(any(target_os = "macos", windows))]
+                        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
                         contents::BrowserAction::Drag(item) => {
-                            match crate::drag::begin(frame, item, |op| {
+                            #[cfg(target_os = "linux")]
+                            let result = {
+                                let mut drag = self
+                                    .linux_drag
+                                    .take()
+                                    .unwrap_or_else(|| crate::drag::LinuxDrag::attach(frame));
+                                let result =
+                                    drag.begin(item, |op| self.try_start(op).map_err(Into::into));
+                                self.linux_drag = Some(drag);
+                                result
+                            };
+                            #[cfg(not(target_os = "linux"))]
+                            let result = crate::drag::begin(frame, item, |op| {
                                 self.try_start(op).map_err(Into::into)
-                            }) {
+                            });
+                            match result {
                                 Ok(()) => {
                                     self.native_drag_position =
                                         ui.input(|i| i.pointer.interact_pos())

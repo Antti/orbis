@@ -140,7 +140,7 @@ pub enum Operation {
     OpenPackage(PathBuf),
     Inspect(PackageSource),
     Browse(PackageSource),
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     DragOut(crate::drag::Transfer),
     Verify {
         source: PackageSource,
@@ -191,7 +191,7 @@ impl Operation {
         match self {
             Self::OpenPackage(_) | Self::Inspect(_) => "Reading package",
             Self::Browse(_) => "Reading package contents",
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
             Self::DragOut(_) => "Drag to a destination",
             Self::Verify { .. } => "Verifying package",
             Self::PreviewExport { .. } => "Checking export",
@@ -216,7 +216,7 @@ impl Operation {
             Self::PreviewExport { .. } | Self::Export(_) => {
                 "Choose an original base with a managed separate update, or the base alone. Close the emulator. Resume checks existing files and preserves conflicts. Do not use an export until verification succeeds."
             }
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
             Self::DragOut(_) => "Check the package and the drop destination, then drag again.",
             Self::Browse(_) => "Reopen the package and try browsing its contents again.",
             Self::OpenPackage(_) | Self::Inspect(_) => {
@@ -274,7 +274,7 @@ impl OutputFolder {
 pub enum Outcome {
     Inspected(Box<PackageInfo>),
     Contents(PackageContents),
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     DragDismissed,
     UpdateTarget(std::result::Result<install::GameTarget, install::InstallError>),
     Verified(Box<VerificationReport>),
@@ -385,7 +385,7 @@ fn execute(operation: Operation, progress: &impl ExtractProgress) -> Result<Outc
             Ok(Outcome::Inspected(Box::new(inspect(&source)?)))
         }
         Operation::Inspect(source) => Ok(Outcome::Inspected(Box::new(inspect(&source)?))),
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         Operation::DragOut(transfer) => transfer.run(progress),
         Operation::Browse(source) => {
             Ok(Outcome::Contents(PackageContents::read(source, progress)?))

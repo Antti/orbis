@@ -215,7 +215,7 @@ jobs:
         with:
           key: desktop-${{ matrix.target }}
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes libxkbcommon-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install --yes libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
       - run: cargo test -p orbis-desktop --release --locked --target ${{ matrix.target }}
       - run: cargo build -p orbis-desktop --release --locked --target ${{ matrix.target }}
       - name: Package desktop app
