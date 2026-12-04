@@ -1,9 +1,11 @@
 //! Explorer requests package contents by index from a virtual-file data object.
 use super::Item;
 use crate::operations::{Operation, Outcome, Result};
-use orbis_cli::{ExtractError, ExtractProgress};
+#[cfg(test)]
+use orbis_cli::ExtractError;
+use orbis_cli::{ExtractProgress, SelectedPackageFile};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use session::Session;
+use session::{Completion, Session};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -36,6 +38,7 @@ mod directories;
 mod selection;
 mod session;
 mod shell_offer;
+mod sync_progress;
 pub(crate) use selection::ExplorerIndex;
 pub(super) use selection::Selection;
 #[cfg(test)]
@@ -70,29 +73,31 @@ impl Transfer {
             inner: progress,
             session: &self.session,
         };
-        let result = self.serve(&progress);
-        self.session.cancel();
+        let result = self.session.finish(self.serve(&progress));
         self.stage.close()?;
-        result
+        result.outcome()
     }
 
-    fn serve(&self, progress: &impl ExtractProgress) -> Result<Outcome> {
+    fn serve(&self, progress: &impl ExtractProgress) -> Completion {
         loop {
             if progress.is_cancelled() {
-                return Err(ExtractError::Cancelled.into());
+                return Completion::Cancelled;
             }
             match self.requests.recv_timeout(Duration::from_millis(100)) {
                 Ok(reply) => {
-                    let result = self.item.extract(self.stage.path(), progress);
-                    let _ = reply.send(result.is_ok());
-                    result?;
+                    if let Err(error) = self.item.extract(self.stage.path(), progress) {
+                        let end = self.session.finish(Completion::from_error(error.as_ref()));
+                        let _ = reply.send(false);
+                        return end;
+                    }
+                    let _ = reply.send(true);
                     progress.phase("Copying to File Explorer");
                 }
-                // Explorer releases the data object and its readers after copying.
+                // Also handles receivers that never negotiate async completion.
                 Err(RecvTimeoutError::Disconnected) if progress.is_cancelled() => {
-                    return Err(ExtractError::Cancelled.into());
+                    return Completion::Cancelled;
                 }
-                Err(RecvTimeoutError::Disconnected) => return Ok(Outcome::DragDismissed),
+                Err(RecvTimeoutError::Disconnected) => return Completion::Done,
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
@@ -101,6 +106,7 @@ impl Transfer {
 
 struct Staging {
     directory: PathBuf,
+    source: Weak<SelectedPackageFile>,
     session: Weak<Session>,
     parent: PathBuf,
     request: Sender<Request>,
@@ -108,17 +114,28 @@ struct Staging {
 }
 
 impl Staging {
+    fn validate_source(&self, session: &Session) -> windows::core::Result<()> {
+        use windows::{Win32::Foundation::E_ABORT, core::Error};
+        let source = self.source.upgrade().ok_or_else(|| Error::from(E_ABORT))?;
+        if let Err(error) = source.validate() {
+            session.finish(Completion::from_error(&error));
+            return session.check_active();
+        }
+        Ok(())
+    }
+
     fn open(self: &Arc<Self>, entry: &Entry) -> io::Result<SourceReader> {
         let session = self.session.upgrade().ok_or_else(session::cancelled)?;
-        if session.is_cancelled() {
+        if session.is_finished() {
             return Err(session::cancelled());
         }
         if entry.bytes.is_none() {
+            self.validate_source(&session).map_err(io::Error::other)?;
             return Ok(SourceReader::seekable(io::Cursor::new([])));
         }
         let prepared = self.prepared.get_or_init(|| {
             let (reply, result) = mpsc::channel();
-            self.request.send(reply).is_ok() && result.recv() == Ok(true)
+            self.request.send(reply).is_ok() && sync_progress::wait_for_stage(&result, &session)
         });
         if !prepared {
             return Err(io::Error::other("Could not extract the dragged item"));
@@ -138,7 +155,7 @@ struct StagingProgress<'a, P> {
 
 impl<P: ExtractProgress> ExtractProgress for StagingProgress<'_, P> {
     fn is_cancelled(&self) -> bool {
-        self.inner.is_cancelled() || self.session.is_cancelled()
+        self.inner.is_cancelled() || self.session.is_finished()
     }
     fn phase(&self, name: &str) {
         self.inner.phase(name);
@@ -147,9 +164,11 @@ impl<P: ExtractProgress> ExtractProgress for StagingProgress<'_, P> {
         self.inner.warning(warning);
     }
     fn bytes_total(&self, bytes: u64) {
+        self.session.set_total(bytes);
         self.inner.bytes_total(bytes);
     }
     fn bytes_processed(&self, bytes: u64) {
+        self.session.advance(bytes);
         self.inner.bytes_processed(bytes);
     }
     fn entry_start(&self, path: &Path, current: usize, total: usize) {
@@ -185,6 +204,7 @@ fn prepare_offer(item: Item) -> Result<(IDataObject, Transfer)> {
     let (request, requests) = mpsc::channel();
     let staging = Arc::new(Staging {
         directory: directory.path().to_owned(),
+        source: item.package.file_ref(),
         session: Arc::downgrade(&session),
         parent: Path::new(&item.path)
             .parent()
@@ -243,12 +263,21 @@ pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -
     unsafe {
         capability.SetAsyncMode(true)?;
     }
+    let session = transfer.session.clone();
     start(Operation::DragOut(transfer));
     let result = unsafe { SHDoDragDrop(Some(hwnd), &offer, None, DROPEFFECT_COPY) };
-    if !unsafe { capability.InOperation()? }.as_bool() {
-        unsafe {
-            capability.SetAsyncMode(false)?;
+    let finish = (|| -> windows::core::Result<()> {
+        result?;
+        if !unsafe { capability.InOperation()? }.as_bool() {
+            unsafe {
+                capability.SetAsyncMode(false)?;
+            }
+            session.finish(Completion::Done);
         }
+        Ok(())
+    })();
+    if let Err(error) = &finish {
+        session.finish(Completion::Failed(error.clone()));
     }
     // OLE consumes the mouse-up in its modal loop. Let winit release its
     // capture as well, so the next click begins a fresh gesture.
@@ -261,6 +290,6 @@ pub fn begin(frame: &eframe::Frame, item: Item, start: impl FnOnce(Operation)) -
             }
         }
     }
-    result?;
+    finish?;
     Ok(())
 }

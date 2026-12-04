@@ -22,7 +22,7 @@ use windows::{
 
 // uroot/sce_sys contains the game file and an explicitly empty directory.
 // Package metadata contributes param.sfo to the same folder in the combined view.
-fn listing(root: &Path) -> Arc<PackageContents> {
+fn listing(root: &Path) -> PackageContents {
     let path = root.join("test.pkg");
     fs::write(&path, crate::drag::fixtures::pkg_with_empty_folder()).unwrap();
     let Outcome::Inspected(info) =
@@ -35,13 +35,18 @@ fn listing(root: &Path) -> Arc<PackageContents> {
     else {
         panic!("expected contents")
     };
-    Arc::new(contents)
+    contents
 }
 
-fn select(contents: &Arc<PackageContents>, path: &str, scope: ExtractionScope) -> Item {
+fn select(contents: &PackageContents, path: &str, scope: ExtractionScope) -> Item {
     Item::from_row(
         contents,
-        contents.items.iter().position(|e| e.path == path).unwrap(),
+        contents
+            .listing
+            .items
+            .iter()
+            .position(|e| e.path == path)
+            .unwrap(),
         scope,
     )
 }
@@ -228,7 +233,7 @@ fn shell_copies_selected_files_and_folders_including_empty_directories() {
 fn invalid_windows_names_fail_before_offering_the_selected_layer() {
     let temp = tempfile::tempdir().unwrap();
     let mut listing = listing(temp.path());
-    let contents = Arc::get_mut(&mut listing).unwrap();
+    let contents = Arc::get_mut(&mut listing.listing).unwrap();
     let long = format!("deep/{}/{}", "a".repeat(150), "b".repeat(110));
     contents.items.push(ContentPath {
         path: "deep".into(),
@@ -289,7 +294,7 @@ fn large_folder_enters_the_drag_without_rendering_descriptors() {
     let _ole = OleApartment::enter().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let mut listing = listing(temp.path());
-    let contents = Arc::get_mut(&mut listing).unwrap();
+    let contents = Arc::get_mut(&mut listing.listing).unwrap();
     contents.items.extend((0..100_000).map(|i| ContentPath {
         path: format!("sce_sys/texture-{i:06}"),
         bytes: Some(4),
@@ -338,27 +343,21 @@ fn large_folder_enters_the_drag_without_rendering_descriptors() {
 }
 
 #[test]
-fn cancelling_an_async_stream_cleans_up_and_allows_a_second_drop() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use windows::Win32::Foundation::{E_ABORT, S_OK};
-
-    #[derive(Default)]
-    struct Progress(AtomicBool);
-    impl ExtractProgress for Progress {
-        fn is_cancelled(&self) -> bool {
-            self.0.load(Ordering::Acquire)
-        }
-    }
+fn async_completion_releases_staging_while_explorer_retains_the_offer_and_stream() {
+    use crate::operations::Failure;
+    use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED, ERROR_DISK_FULL, S_OK};
 
     let _ole = OleApartment::enter().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let listing = listing(temp.path());
-    enum Finish {
-        AppCancel,
-        ExplorerCancel,
-        Complete,
-    }
-    for finish in [Finish::AppCancel, Finish::ExplorerCancel, Finish::Complete] {
+    // None simulates the user pressing Cancel in Orbis rather than in Explorer.
+    for result in [
+        None,
+        Some(E_ABORT),
+        Some(ERROR_CANCELLED.to_hresult()),
+        Some(ERROR_DISK_FULL.to_hresult()),
+        Some(S_OK),
+    ] {
         let (object, transfer) = prepare_offer(select(
             &listing,
             "sce_sys/payload.txt",
@@ -366,67 +365,63 @@ fn cancelling_an_async_stream_cleans_up_and_allows_a_second_drop() {
         ))
         .unwrap();
         let stage = transfer.stage.path().to_owned();
-        let progress = Arc::new(Progress::default());
+        let progress = Arc::new(crate::worker::Progress::default());
         let worker_progress = progress.clone();
         let worker = std::thread::spawn(move || transfer.run(&*worker_progress));
         let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
         unsafe {
             capability.SetAsyncMode(true).unwrap();
             capability.StartOperation(None).unwrap();
-            assert!(capability.InOperation().unwrap().as_bool());
         }
-        let format = FORMATETC {
-            cfFormat: unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16,
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: 0,
-            tymed: TYMED_ISTREAM.0 as u32,
-            ..Default::default()
-        };
-        let medium = directories::Medium(unsafe { object.GetData(&format).unwrap() });
+        let medium = directories::Medium(unsafe { object.GetData(&file_contents(0)).unwrap() });
         let stream = unsafe { medium.0.u.pstm.as_ref().unwrap() };
-        let mut byte = 0u8;
+        let mut bytes = [0u8; 4];
         let mut count = 0;
-        let read = |byte: &mut u8, count: &mut u32| unsafe {
-            stream.Read(std::ptr::from_mut(byte).cast(), 1, Some(count))
-        };
-        assert_eq!(read(&mut byte, &mut count), S_OK);
-        assert_eq!((byte, count), (b'g', 1));
-        if matches!(finish, Finish::AppCancel) {
-            progress.0.store(true, Ordering::Release);
-            assert!(worker.join().unwrap().is_err());
-            assert!(
-                !stage.exists(),
-                "close must be safe with a live Shell stream"
-            );
-            assert_eq!(read(&mut byte, &mut count), E_ABORT);
-            assert_eq!(count, 0);
-            unsafe { capability.EndOperation(E_ABORT, None, 0).unwrap() };
-            drop((medium, capability, object));
+        assert_eq!(
+            unsafe { stream.Read(bytes.as_mut_ptr().cast(), 4, Some(&mut count)) },
+            S_OK
+        );
+        assert_eq!((count, &bytes), (4, b"game"));
+
+        if let Some(hr) = result {
+            let effect = if hr == S_OK { DROPEFFECT_COPY.0 } else { 0 };
+            unsafe { capability.EndOperation(hr, None, effect).unwrap() };
         } else {
-            let (result, effect) = if matches!(finish, Finish::ExplorerCancel) {
-                (E_ABORT, 0)
-            } else {
-                let mut rest = [0u8; 3];
-                assert_eq!(
-                    unsafe { stream.Read(rest.as_mut_ptr().cast(), 3, Some(&mut count)) },
-                    S_OK
-                );
-                assert_eq!(count, 3);
-                assert_eq!(&rest, b"ame");
-                (S_OK, DROPEFFECT_COPY.0)
-            };
-            unsafe { capability.EndOperation(result, None, effect).unwrap() };
-            if matches!(finish, Finish::ExplorerCancel) {
-                assert_eq!(read(&mut byte, &mut count), E_ABORT);
-                assert!(worker.join().unwrap().is_err());
-                assert!(!stage.exists());
-                drop((medium, capability, object));
-            } else {
-                drop((medium, capability, object));
-                worker.join().unwrap().unwrap();
-            }
+            progress
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !worker.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker waited for Shell to release its references"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let outcome = worker.join().unwrap();
+        if result == Some(S_OK) {
+            assert!(matches!(outcome.unwrap(), Outcome::DragDismissed));
+        } else if result == Some(ERROR_DISK_FULL.to_hresult()) {
+            let error = outcome.unwrap_err();
+            assert!(!Failure::from_error(error.as_ref()).cancelled);
+            assert_eq!(
+                error.downcast_ref::<windows::core::Error>().unwrap().code(),
+                ERROR_DISK_FULL.to_hresult()
+            );
+        } else {
+            assert!(Failure::from_error(outcome.unwrap_err().as_ref()).cancelled);
         }
         assert!(!stage.exists());
+        assert_eq!(
+            unsafe { stream.Read(bytes.as_mut_ptr().cast(), 1, Some(&mut count)) },
+            E_ABORT
+        );
+        assert_eq!(count, 0);
+        if result.is_none() {
+            unsafe { capability.EndOperation(E_ABORT, None, 0).unwrap() };
+        }
+        drop((medium, capability, object));
     }
 }
 
@@ -434,7 +429,7 @@ fn cancelling_an_async_stream_cleans_up_and_allows_a_second_drop() {
 fn case_collisions_block_only_selections_containing_both_names() {
     let temp = tempfile::tempdir().unwrap();
     let mut listing = listing(temp.path());
-    let contents = Arc::get_mut(&mut listing).unwrap();
+    let contents = Arc::get_mut(&mut listing.listing).unwrap();
     use ExtractionScope::{All, Filesystem, Metadata};
     for (path, bytes, scope) in [
         ("sce_sys/Menu", None, Filesystem),
@@ -472,12 +467,15 @@ fn cancelling_before_descriptors_revokes_an_empty_folder_offer() {
     use windows::Win32::Foundation::E_ABORT;
     let _ole = OleApartment::enter().unwrap();
     let temp = tempfile::tempdir().unwrap();
+    let contents = listing(temp.path());
+    let file = contents.package.file_ref();
     let (object, transfer) = prepare_offer(select(
-        &listing(temp.path()),
+        &contents,
         "sce_sys/empty",
         ExtractionScope::Filesystem,
     ))
     .unwrap();
+    drop(contents);
     let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
     unsafe {
         capability.SetAsyncMode(true).unwrap();
@@ -489,6 +487,10 @@ fn cancelling_before_descriptors_revokes_an_empty_folder_offer() {
         .cancelled
         .store(true, std::sync::atomic::Ordering::Release);
     assert!(transfer.run(&progress).is_err());
+    assert!(
+        file.upgrade().is_none(),
+        "Shell retained the package after cancellation"
+    );
     for format in [directories::descriptor_format().unwrap(), file_contents(0)] {
         assert_eq!(unsafe { object.QueryGetData(&format) }, E_ABORT);
         assert_eq!(
@@ -577,5 +579,112 @@ fn explorer_abort_stops_extraction_while_the_first_stream_is_pending() {
         error.downcast_ref::<ExtractError>(),
         Some(ExtractError::Cancelled)
     ));
+    assert!(!stage.exists());
+}
+
+#[test]
+fn empty_folder_rechecks_the_selected_package_before_returning_data() {
+    use windows::Win32::Foundation::E_FAIL;
+    let _ole = OleApartment::enter().unwrap();
+    for format in [directories::descriptor_format().unwrap(), file_contents(0)] {
+        let temp = tempfile::tempdir().unwrap();
+        let contents = listing(temp.path());
+        let (object, transfer) = prepare_offer(select(
+            &contents,
+            "sce_sys/empty",
+            ExtractionScope::Filesystem,
+        ))
+        .unwrap();
+        let path = temp.path().join("test.pkg");
+        fs::rename(&path, temp.path().join("original.pkg")).unwrap();
+        fs::write(&path, crate::drag::fixtures::pkg_with_empty_folder()).unwrap();
+        let worker = std::thread::spawn(move || transfer.run(&SilentProgress));
+        let error = unsafe { object.GetData(&format) }.err().unwrap();
+        assert_eq!(error.code(), E_FAIL);
+        let worker_error = worker.join().unwrap().unwrap_err();
+        assert!(
+            worker_error.to_string().contains("selected PKG changed"),
+            "{worker_error}"
+        );
+    }
+}
+
+#[test]
+fn synchronous_staging_can_be_cancelled_while_get_data_blocks_the_caller() {
+    use std::time::Instant;
+    use windows::{
+        Win32::{
+            Foundation::E_ABORT,
+            UI::WindowsAndMessaging::{
+                FindWindowExW, GetWindowThreadProcessId, IDCANCEL, WM_COMMAND,
+            },
+        },
+        core::w,
+    };
+    struct SlowExtraction(Arc<Session>);
+    impl ExtractProgress for SlowExtraction {
+        fn phase(&self, name: &str) {
+            if name == "Reading filesystem" {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !self.0.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+    let _ole = OleApartment::enter().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (object, transfer) = prepare_offer(select(
+        &listing(temp.path()),
+        "sce_sys/payload.txt",
+        ExtractionScope::Filesystem,
+    ))
+    .unwrap();
+    let stage = transfer.stage.path().to_owned();
+    let session = transfer.session.clone();
+    let worker = std::thread::spawn(move || transfer.run(&SlowExtraction(session)));
+    // Exercise the actual Shell dialog from a different thread while this STA is
+    // synchronously servicing GetData. Only send Cancel to our own process.
+    let click = std::thread::spawn(|| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            let mut previous = None;
+            while let Ok(window) =
+                unsafe { FindWindowExW(None, previous, None, w!("Extracting package files")) }
+            {
+                let mut pid = 0;
+                unsafe {
+                    GetWindowThreadProcessId(window, Some(&mut pid));
+                }
+                if pid == std::process::id() {
+                    unsafe {
+                        PostMessageW(
+                            Some(window),
+                            WM_COMMAND,
+                            WPARAM(IDCANCEL.0 as usize),
+                            LPARAM(0),
+                        )
+                        .unwrap();
+                    }
+                    return true;
+                }
+                previous = Some(window);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    });
+    let result = unsafe { object.GetData(&file_contents(0)) }.map(directories::Medium);
+    // Release the offer before assertions so a failed test can still finish the worker.
+    drop(object);
+    assert!(
+        click.join().unwrap(),
+        "could not find the synchronous progress dialog"
+    );
+    assert_eq!(result.err().unwrap().code(), E_ABORT);
+    assert!(
+        crate::operations::Failure::from_error(worker.join().unwrap().unwrap_err().as_ref())
+            .cancelled
+    );
     assert!(!stage.exists());
 }

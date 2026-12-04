@@ -1,6 +1,6 @@
 //! Keep the Shell's format storage and async-operation lifetime, and deliver
 //! the receiver's EndOperation result to the extraction worker.
-use super::{Session, data_object::DeferredFiles};
+use super::{Completion, Session, data_object::DeferredFiles};
 use std::sync::Weak;
 use windows::{
     Win32::{
@@ -47,16 +47,20 @@ impl IDataObjectAsyncCapability_Impl for ShellOffer_Impl {
         unsafe { self.capability.resolve()?.GetAsyncMode() }
     }
     fn StartOperation(&self, ctx: Ref<'_, IBindCtx>) -> Result<()> {
-        unsafe { self.capability.resolve()?.StartOperation(ctx.as_ref()) }
+        unsafe {
+            self.capability.resolve()?.StartOperation(ctx.as_ref())?;
+        }
+        if let Some(session) = self.session.upgrade() {
+            session.start_async();
+        }
+        Ok(())
     }
     fn InOperation(&self) -> Result<BOOL> {
         unsafe { self.capability.resolve()?.InOperation() }
     }
     fn EndOperation(&self, result: HRESULT, ctx: Ref<'_, IBindCtx>, effects: u32) -> Result<()> {
-        if (result.is_err() || effects == 0)
-            && let Some(session) = self.session.upgrade()
-        {
-            session.cancel();
+        if let Some(session) = self.session.upgrade() {
+            session.finish(Completion::from_shell(result));
         }
         unsafe {
             self.capability

@@ -3,6 +3,7 @@ use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope, ListedItem, PkgE
 use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
+    sync::Arc,
 };
 
 #[derive(Debug)]
@@ -23,12 +24,17 @@ pub enum UnavailableLayer {
 #[derive(Debug)]
 pub struct PackageContents {
     pub package: PackageSource,
-    pub items: Vec<ContentPath>,
+    pub listing: Arc<ContentListing>,
     pub unavailable: Option<UnavailableLayer>,
+    // Paths that require choosing one of the two package layers.
+    requires_layer: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+pub struct ContentListing {
+    pub items: Vec<ContentPath>,
     #[cfg(windows)]
     pub(crate) explorer_index: crate::drag::ExplorerIndex,
-    // Paths (including parent folders) that would request conflicting outputs in the combined view.
-    requires_layer: BTreeSet<String>,
 }
 
 impl PackageContents {
@@ -82,34 +88,33 @@ impl PackageContents {
             bytes: None,
             scope: ExtractionScope::Metadata,
         }));
-        let mut listing = Self {
-            package,
-            items,
-            unavailable,
-            requires_layer: BTreeSet::new(),
+        let mut requires_layer = BTreeSet::new();
+        Self::add_filesystem(&mut items, files, &mut requires_layer, progress)?;
+        items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let listing = ContentListing {
             #[cfg(windows)]
-            explorer_index: Default::default(),
+            explorer_index: crate::drag::ExplorerIndex::index(&items, progress)?,
+            items,
         };
-        listing.add_filesystem(files, progress)?;
-        listing.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        #[cfg(windows)]
-        {
-            listing.explorer_index = crate::drag::ExplorerIndex::index(&listing.items, progress)?;
-        }
         if progress.is_cancelled() {
             return Err(ExtractError::Cancelled.into());
         }
-        Ok(listing)
+        Ok(Self {
+            package,
+            listing: Arc::new(listing),
+            unavailable,
+            requires_layer,
+        })
     }
 
     fn add_filesystem(
-        &mut self,
+        items: &mut Vec<ContentPath>,
         files: Vec<ListedItem>,
+        requires_layer: &mut BTreeSet<String>,
         progress: &impl ExtractProgress,
     ) -> Result<()> {
         // Use the extractor's case-insensitive output namespace when comparing layers.
-        let metadata: HashMap<_, _> = self
-            .items
+        let metadata: HashMap<_, _> = items
             .iter()
             .enumerate()
             .map(|(i, entry)| (entry.path.to_lowercase(), i))
@@ -120,19 +125,19 @@ impl PackageContents {
             }
             let Some(path) = file.path else { continue };
             if let Some(&index) = metadata.get(&path.to_lowercase()) {
-                let entry = &mut self.items[index];
+                let entry = &mut items[index];
                 if entry.path == path && entry.bytes.is_none() && file.is_directory {
                     entry.scope = ExtractionScope::All;
                     continue;
                 }
                 for name in [&entry.path, &path] {
-                    self.requires_layer.insert(name.clone());
+                    requires_layer.insert(name.clone());
                     for (end, _) in name.match_indices('/') {
-                        self.requires_layer.insert(name[..end].to_owned());
+                        requires_layer.insert(name[..end].to_owned());
                     }
                 }
             }
-            self.items.push(ContentPath {
+            items.push(ContentPath {
                 path,
                 bytes: (!file.is_directory).then_some(file.size),
                 scope: ExtractionScope::Filesystem,
@@ -163,10 +168,11 @@ impl PackageContents {
             }
             let source = if view == ExtractionScope::All {
                 let index = self
+                    .listing
                     .items
                     .binary_search_by(|item| item.path.cmp(path))
                     .ok()?;
-                self.items[index].scope
+                self.listing.items[index].scope
             } else {
                 view
             };

@@ -1,5 +1,5 @@
 //! Advertise the two Shell formats immediately. Render the selected subtree when a receiver asks for data.
-use super::{Selection, Staging, directories};
+use super::{Selection, Session, Staging, directories};
 use std::sync::{Arc, OnceLock};
 use virtual_file_transfer::{FactorySource, TransferRequest, VirtualFile};
 use windows::{
@@ -97,7 +97,7 @@ impl DeferredFiles {
             .map_err(Clone::clone)
     }
 
-    fn check(&self, format: &FORMATETC) -> Result<()> {
+    fn check(&self, format: &FORMATETC) -> Result<Arc<Session>> {
         if format.dwAspect != DVASPECT_CONTENT.0 {
             return Err(DV_E_DVASPECT.into());
         }
@@ -122,19 +122,13 @@ impl DeferredFiles {
         {
             return Err(DV_E_LINDEX.into());
         }
-        self.check_active()
-    }
-
-    fn check_active(&self) -> Result<()> {
-        if self
+        let session = self
             .stage
             .session
             .upgrade()
-            .is_none_or(|s| s.is_cancelled())
-        {
-            return Err(E_ABORT.into());
-        }
-        Ok(())
+            .ok_or_else(|| Error::from(E_ABORT))?;
+        session.check_active()?;
+        Ok(session)
     }
 }
 
@@ -142,7 +136,10 @@ impl DeferredFiles {
 impl IDataObject_Impl for DeferredFiles_Impl {
     fn GetData(&self, format: *const FORMATETC) -> Result<STGMEDIUM> {
         let format = unsafe { format.as_ref() }.ok_or(DV_E_FORMATETC)?;
-        self.check(format)?;
+        let session = self.check(format)?;
+        if format.cfFormat == self.descriptors {
+            self.stage.validate_source(&session)?;
+        }
         let result = (|| {
             let rendered = self.rendered()?;
             let streams = rendered.streams.resolve()?;
@@ -155,7 +152,7 @@ impl IDataObject_Impl for DeferredFiles_Impl {
         })()
         .map(directories::Medium);
         // Rendering and opening the first stream can both overlap cancellation.
-        self.check_active()?;
+        session.check_active()?;
         Ok(std::mem::take(&mut result?.0))
     }
 

@@ -1,36 +1,130 @@
 //! The worker owns the staging directory. A Shell stream leases a file handle
 //! that the session can close even if Explorer retains the COM object.
 use super::Staging;
+use crate::operations::{Failure, Outcome, Result};
+use orbis_cli::ExtractError;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use virtual_file_transfer::{CancellationToken, SourceReader};
+use windows::{
+    Win32::Foundation::{DRAGDROP_S_CANCEL, E_ABORT, E_FAIL, ERROR_CANCELLED},
+    core::{Error, HRESULT},
+};
 
 type Handle = Mutex<Option<File>>;
 
 #[derive(Default)]
 struct Active {
+    asynchronous: bool,
     streams: Option<CancellationToken>,
     readers: Vec<Weak<Handle>>,
 }
 
-pub(super) struct Session(Mutex<Option<Active>>);
+#[derive(Clone)]
+pub(super) enum Completion {
+    Done,
+    Cancelled,
+    Failed(Error),
+}
+
+impl Completion {
+    pub(super) fn from_shell(result: HRESULT) -> Self {
+        if result == E_ABORT
+            || result == ERROR_CANCELLED.to_hresult()
+            || result == DRAGDROP_S_CANCEL
+        {
+            Self::Cancelled
+        } else if result.is_err() {
+            Self::Failed(Error::from_hresult(result))
+        } else {
+            Self::Done
+        }
+    }
+
+    pub(super) fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
+        let failure = Failure::from_error(error);
+        if failure.cancelled {
+            Self::Cancelled
+        } else {
+            Self::Failed(Error::new(E_FAIL, failure.details))
+        }
+    }
+
+    pub(super) fn outcome(self) -> Result<Outcome> {
+        match self {
+            Self::Done => Ok(Outcome::DragDismissed),
+            Self::Cancelled => Err(ExtractError::Cancelled.into()),
+            Self::Failed(error) => Err(error.into()),
+        }
+    }
+}
+
+enum State {
+    Active(Active),
+    Finished(Completion),
+}
+
+impl State {
+    fn active(&mut self) -> io::Result<&mut Active> {
+        match self {
+            Self::Active(active) => Ok(active),
+            Self::Finished(_) => Err(cancelled()),
+        }
+    }
+}
+
+pub(super) struct Session {
+    state: Mutex<State>,
+    total: AtomicU64,
+    processed: AtomicU64,
+}
 
 impl Session {
     pub(super) fn new() -> Self {
-        Self(Mutex::new(Some(Active::default())))
+        Self {
+            state: Mutex::new(State::Active(Active::default())),
+            total: AtomicU64::new(0),
+            processed: AtomicU64::new(0),
+        }
     }
 
-    pub(super) fn is_cancelled(&self) -> bool {
-        self.0.lock().unwrap().is_none()
+    pub(super) fn check_active(&self) -> windows::core::Result<()> {
+        match &*self.state.lock().unwrap() {
+            State::Active(_) => Ok(()),
+            State::Finished(Completion::Failed(error)) => Err(error.clone()),
+            State::Finished(_) => Err(E_ABORT.into()),
+        }
     }
 
-    pub(super) fn cancel(&self) {
-        let mut state = self.0.lock().unwrap();
-        if let Some(active) = state.take() {
+    pub(super) fn is_finished(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), State::Finished(_))
+    }
+
+    pub(super) fn start_async(&self) {
+        if let State::Active(active) = &mut *self.state.lock().unwrap() {
+            active.asynchronous = true;
+        }
+    }
+
+    pub(super) fn needs_sync_dialog(&self) -> bool {
+        matches!(&*self.state.lock().unwrap(), State::Active(active) if !active.asynchronous)
+    }
+
+    pub(super) fn finish(&self, completion: Completion) -> Completion {
+        let mut state = self.state.lock().unwrap();
+        if let State::Finished(first) = &*state {
+            return first.clone();
+        }
+        if let State::Active(active) =
+            std::mem::replace(&mut *state, State::Finished(completion.clone()))
+        {
             if let Some(token) = active.streams {
                 token.cancel();
             }
@@ -38,17 +132,34 @@ impl Session {
                 reader.lock().unwrap().take();
             }
         }
+        completion
+    }
+
+    pub(super) fn set_total(&self, bytes: u64) {
+        self.processed.store(0, Ordering::Relaxed);
+        self.total.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn advance(&self, bytes: u64) {
+        self.processed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn bytes(&self) -> (u64, u64) {
+        (
+            self.processed.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
     }
 
     pub(super) fn attach(&self, token: CancellationToken) -> io::Result<()> {
-        let mut state = self.0.lock().unwrap();
-        state.as_mut().ok_or_else(cancelled)?.streams = Some(token);
+        let mut state = self.state.lock().unwrap();
+        state.active()?.streams = Some(token);
         Ok(())
     }
 
     pub(super) fn open(&self, path: &Path, stage: Arc<Staging>) -> io::Result<SourceReader> {
-        let mut state = self.0.lock().unwrap();
-        let active = state.as_mut().ok_or_else(cancelled)?;
+        let mut state = self.state.lock().unwrap();
+        let active = state.active()?;
         let file = Arc::new(Mutex::new(Some(File::open(path)?)));
         active.readers.retain(|r| r.strong_count() > 0);
         active.readers.push(Arc::downgrade(&file));
@@ -60,13 +171,19 @@ impl Session {
 
     #[cfg(test)]
     pub(super) fn has_stream_table(&self) -> bool {
-        self.0.lock().unwrap().as_ref().unwrap().streams.is_some()
+        self.state
+            .lock()
+            .unwrap()
+            .active()
+            .unwrap()
+            .streams
+            .is_some()
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.cancel();
+        self.finish(Completion::Cancelled);
     }
 }
 
