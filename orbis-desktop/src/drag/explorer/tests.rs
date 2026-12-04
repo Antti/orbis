@@ -351,12 +351,17 @@ fn async_completion_releases_staging_while_explorer_retains_the_offer_and_stream
     let temp = tempfile::tempdir().unwrap();
     let listing = listing(temp.path());
     // None simulates the user pressing Cancel in Orbis rather than in Explorer.
-    for result in [
-        None,
-        Some(E_ABORT),
-        Some(ERROR_CANCELLED.to_hresult()),
-        Some(ERROR_DISK_FULL.to_hresult()),
-        Some(S_OK),
+    for (result, effect) in [
+        (None, 0),
+        (Some(E_ABORT), 0),
+        (Some(ERROR_CANCELLED.to_hresult()), 0),
+        (
+            Some(windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED),
+            0,
+        ),
+        (Some(S_OK), 0),
+        (Some(ERROR_DISK_FULL.to_hresult()), 0),
+        (Some(S_OK), DROPEFFECT_COPY.0),
     ] {
         let (object, transfer) = prepare_offer(select(
             &listing,
@@ -384,7 +389,6 @@ fn async_completion_releases_staging_while_explorer_retains_the_offer_and_stream
         assert_eq!((count, &bytes), (4, b"game"));
 
         if let Some(hr) = result {
-            let effect = if hr == S_OK { DROPEFFECT_COPY.0 } else { 0 };
             unsafe { capability.EndOperation(hr, None, effect).unwrap() };
         } else {
             progress
@@ -400,7 +404,7 @@ fn async_completion_releases_staging_while_explorer_retains_the_offer_and_stream
             std::thread::sleep(Duration::from_millis(10));
         }
         let outcome = worker.join().unwrap();
-        if result == Some(S_OK) {
+        if effect == DROPEFFECT_COPY.0 {
             assert!(matches!(outcome.unwrap(), Outcome::DragDismissed));
         } else if result == Some(ERROR_DISK_FULL.to_hresult()) {
             let error = outcome.unwrap_err();

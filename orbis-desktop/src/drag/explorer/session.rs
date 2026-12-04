@@ -14,7 +14,10 @@ use std::{
 };
 use virtual_file_transfer::{CancellationToken, SourceReader};
 use windows::{
-    Win32::Foundation::{DRAGDROP_S_CANCEL, E_ABORT, E_FAIL, ERROR_CANCELLED},
+    Win32::{
+        Foundation::{DRAGDROP_S_CANCEL, E_ABORT, E_FAIL, ERROR_CANCELLED},
+        UI::Shell::{COPYENGINE_E_CANCELLED, COPYENGINE_E_USER_CANCELLED},
+    },
     core::{Error, HRESULT},
 };
 
@@ -35,10 +38,12 @@ pub(super) enum Completion {
 }
 
 impl Completion {
-    pub(super) fn from_shell(result: HRESULT) -> Self {
-        if result == E_ABORT
-            || result == ERROR_CANCELLED.to_hresult()
-            || result == DRAGDROP_S_CANCEL
+    pub(super) fn from_shell(result: HRESULT, effects: u32) -> Self {
+        if matches!(
+            result,
+            E_ABORT | DRAGDROP_S_CANCEL | COPYENGINE_E_USER_CANCELLED | COPYENGINE_E_CANCELLED
+        ) || result == ERROR_CANCELLED.to_hresult()
+            || (result.is_ok() && effects == 0)
         {
             Self::Cancelled
         } else if result.is_err() {

@@ -60,7 +60,7 @@ impl IDataObjectAsyncCapability_Impl for ShellOffer_Impl {
     }
     fn EndOperation(&self, result: HRESULT, ctx: Ref<'_, IBindCtx>, effects: u32) -> Result<()> {
         if let Some(session) = self.session.upgrade() {
-            session.finish(Completion::from_shell(result));
+            session.finish(Completion::from_shell(result, effects));
         }
         unsafe {
             self.capability
