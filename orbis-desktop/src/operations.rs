@@ -19,7 +19,7 @@ mod contents;
 mod passcode;
 mod verification;
 #[cfg(windows)]
-pub(crate) use contents::ContentPath;
+pub(crate) use contents::{ContentListing, ContentPath};
 pub use contents::{PackageContents, UnavailableLayer};
 pub use passcode::Passcode;
 pub use verification::VerificationReport;
@@ -75,6 +75,11 @@ impl PackageSource {
 
     pub fn path(&self) -> &Path {
         self.file.path()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn file_ref(&self) -> std::sync::Weak<SelectedPackageFile> {
+        Arc::downgrade(&self.file)
     }
 
     pub(crate) fn open(&self) -> Result<orbis_cli::MappedPackage> {

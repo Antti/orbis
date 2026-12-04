@@ -41,12 +41,8 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn from_row(
-        contents: &std::sync::Arc<PackageContents>,
-        index: usize,
-        view: ExtractionScope,
-    ) -> Self {
-        let row = &contents.items[index];
+    pub fn from_row(contents: &PackageContents, index: usize, view: ExtractionScope) -> Self {
+        let row = &contents.listing.items[index];
         let scope = if view == ExtractionScope::All {
             row.scope
         } else {
@@ -60,7 +56,7 @@ impl Item {
             directory: row.bytes.is_none(),
             #[cfg(windows)]
             selection: explorer::Selection {
-                contents: contents.clone(),
+                listing: contents.listing.clone(),
                 index,
                 scope,
             },

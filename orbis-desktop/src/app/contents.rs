@@ -4,7 +4,7 @@ use crate::{
     theme,
 };
 use orbis_cli::ExtractionScope;
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 pub(super) enum BrowserAction {
     Stay,
@@ -14,7 +14,7 @@ pub(super) enum BrowserAction {
 }
 
 pub(super) struct ContentsBrowser {
-    contents: Arc<PackageContents>,
+    contents: PackageContents,
     query: String,
     scope: ExtractionScope,
     matches: Vec<usize>,
@@ -26,8 +26,8 @@ impl ContentsBrowser {
     pub(super) fn new(contents: PackageContents) -> Self {
         Self {
             scope: ExtractionScope::All,
-            matches: (0..contents.items.len()).collect(),
-            contents: Arc::new(contents),
+            matches: (0..contents.listing.items.len()).collect(),
+            contents,
             query: String::new(),
             selected: BTreeSet::new(),
         }
@@ -36,23 +36,25 @@ impl ContentsBrowser {
     fn filter(&mut self) {
         let query = self.query.trim().to_lowercase();
         self.matches.clear();
-        self.matches.extend(
-            self.contents
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(i, item)| {
-                    let visible = self.scope == ExtractionScope::All
-                        || item.scope == ExtractionScope::All
-                        || self.scope == item.scope;
-                    (visible && (query.is_empty() || item.path.to_lowercase().contains(&query)))
-                        .then_some(i)
-                }),
-        );
+        self.matches
+            .extend(
+                self.contents
+                    .listing
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| {
+                        let visible = self.scope == ExtractionScope::All
+                            || item.scope == ExtractionScope::All
+                            || self.scope == item.scope;
+                        (visible && (query.is_empty() || item.path.to_lowercase().contains(&query)))
+                            .then_some(i)
+                    }),
+            );
     }
 
     fn set_selected(&mut self, index: usize, checked: bool) {
-        let item = &self.contents.items[index];
+        let item = &self.contents.listing.items[index];
         if checked {
             if item.bytes.is_none() {
                 let prefix = format!("{}/", item.path);
@@ -155,7 +157,7 @@ impl ContentsBrowser {
             self.filter();
         }
         if self.matches.is_empty() {
-            ui.label(if self.contents.items.is_empty() {
+            ui.label(if self.contents.listing.items.is_empty() {
                 "This package has no listed paths."
             } else {
                 "No matching paths."
@@ -173,7 +175,7 @@ impl ContentsBrowser {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for row in range {
                 let index = self.matches[row];
-                let item = &self.contents.items[index];
+                let item = &self.contents.listing.items[index];
                 let inherited = item
                     .path
                     .match_indices('/')
@@ -467,7 +469,10 @@ mod tests {
         browser.query = "HELLO".into();
         browser.filter();
         assert_eq!(browser.matches.len(), 1);
-        assert_eq!(browser.contents.items[browser.matches[0]].bytes, Some(5));
+        assert_eq!(
+            browser.contents.listing.items[browser.matches[0]].bytes,
+            Some(5)
+        );
 
         let extract = || operations::run(extraction(&app, &output).unwrap(), &SilentProgress);
         assert!(matches!(

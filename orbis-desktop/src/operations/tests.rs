@@ -659,6 +659,7 @@ fn selecting_a_shared_folder_extracts_its_metadata_and_game_files() {
     let contents = browse(&path);
     assert_eq!(
         contents
+            .listing
             .items
             .iter()
             .filter(|i| i.path == "sce_sys")

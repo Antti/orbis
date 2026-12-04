@@ -1,7 +1,13 @@
 use super::Entry;
-use crate::operations::{ContentPath, PackageContents, Result};
+use crate::operations::{ContentListing, ContentPath, Result};
 use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope};
-use std::{cmp::Ordering, collections::HashMap, io, ops::Range, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
+    io,
+    ops::{Bound, Range},
+    sync::Arc,
+};
 use virtual_file_transfer::{FactorySource, SourceReader, VirtualFile};
 use windows::Win32::Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal};
 
@@ -9,11 +15,11 @@ use windows::Win32::Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareSt
 // need lookups in the immutable package listing.
 #[derive(Default, Debug)]
 pub(crate) struct ExplorerIndex {
-    combined: HashMap<String, Arc<str>>,
+    combined: InvalidRoots,
     metadata_only: Vec<usize>,
     shared: Vec<usize>,
-    metadata: HashMap<String, Arc<str>>,
-    filesystem: HashMap<String, Arc<str>>,
+    metadata: InvalidRoots,
+    filesystem: InvalidRoots,
 }
 
 impl ExplorerIndex {
@@ -69,39 +75,16 @@ impl ExplorerIndex {
     }
 
     fn check_name(&mut self, row: &ContentPath) {
-        let Some(mut error) = name_error(&row.path) else {
+        let Some((root, reason)) = invalid_root(row) else {
             return;
         };
-        // Files are staged under their original package path. An invalid staging
-        // component still affects a file dragged from below that component.
-        let staging_error = row
-            .bytes
-            .and_then(|_| row.path.split('/').find_map(name_error));
-        let mut start = 0;
-        loop {
-            let relative = &row.path[start..];
-            let end = relative.find('/').map(|offset| start + offset);
-            let root = &row.path[..end.unwrap_or(row.path.len())];
-            let reason = staging_error.as_ref().unwrap_or(&error);
-            let message: Arc<str> =
-                format!("Cannot drag {} to File Explorer: {reason}", row.path).into();
-            if row.scope != ExtractionScope::Filesystem {
-                self.metadata
-                    .entry(root.into())
-                    .or_insert_with(|| message.clone());
-            }
-            if row.scope != ExtractionScope::Metadata {
-                self.filesystem.entry(root.into()).or_insert(message);
-            }
-            let Some(end) = end else { break };
-            start = end + 1;
-            if staging_error.is_none() {
-                // Selecting a deeper row can bring the advertised path under the limit.
-                let Some(next) = name_error(&row.path[start..]) else {
-                    break;
-                };
-                error = next;
-            }
+        let message: Arc<str> =
+            format!("Cannot drag {} to File Explorer: {reason}", row.path).into();
+        if row.scope != ExtractionScope::Filesystem {
+            self.metadata.insert(root, &message);
+        }
+        if row.scope != ExtractionScope::Metadata {
+            self.filesystem.insert(root, &message);
         }
     }
 
@@ -122,11 +105,7 @@ impl ExplorerIndex {
     }
 }
 
-fn mark_collision(
-    errors: &mut HashMap<String, Arc<str>>,
-    first: &ContentPath,
-    second: &ContentPath,
-) {
+fn mark_collision(errors: &mut InvalidRoots, first: &ContentPath, second: &ContentPath) {
     let reason: Arc<str> = format!(
         "{} and {} resolve to the same File Explorer path",
         first.path, second.path
@@ -134,17 +113,73 @@ fn mark_collision(
     .into();
     // A case-distinct child can still be dragged on its own. Only a
     // selection containing both rows is ambiguous.
-    let mut root = if first.path == second.path {
+    let root = if first.path == second.path {
         &first.path
     } else {
         first.path.rsplit_once('/').map_or("", |(parent, _)| parent)
     };
-    while !root.is_empty() {
-        errors
-            .entry(root.to_owned())
-            .or_insert_with(|| reason.clone());
-        root = root.rsplit_once('/').map_or("", |(parent, _)| parent);
+    if !root.is_empty() {
+        errors.insert(root, &reason);
     }
+}
+
+// An invalid selection also invalidates every selection containing it. Store the
+// deepest invalid root once and search the sorted keys for a descendant at drag time.
+#[derive(Debug, Default)]
+struct InvalidRoots(BTreeMap<String, Arc<str>>);
+
+impl InvalidRoots {
+    fn insert(&mut self, root: &str, message: &Arc<str>) {
+        self.0
+            .entry(root.to_owned())
+            .or_insert_with(|| message.clone());
+    }
+
+    fn get(&self, path: &str) -> Option<&Arc<str>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(path).or_else(|| {
+            let prefix = format!("{path}/");
+            let (root, message) = self
+                .0
+                .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+                .next()?;
+            root.starts_with(&prefix).then_some(message)
+        })
+    }
+}
+
+fn invalid_root(row: &ContentPath) -> Option<(&str, String)> {
+    let mut suffix_units = 0;
+    let mut end = row.path.len();
+    let mut invalid = None;
+    for component in row.path.rsplit('/') {
+        let units = component.encode_utf16().count();
+        let component_error = if units > 255 {
+            Some("a filename component exceeds 255 UTF-16 units".to_owned())
+        } else {
+            name_error(component).map(|error| error.to_string())
+        };
+        suffix_units += units;
+        if let Some(reason) = component_error {
+            // A file also needs all of its original staging ancestors.
+            if row.bytes.is_some() {
+                return Some((&row.path, reason));
+            }
+            if invalid.is_none() {
+                invalid = Some((&row.path[..end], reason));
+            }
+        } else if suffix_units > 259 && invalid.is_none() {
+            invalid = Some((
+                &row.path[..end],
+                "the virtual path exceeds 259 UTF-16 units".into(),
+            ));
+        }
+        end = end.saturating_sub(component.len() + 1);
+        suffix_units += 1; // separator before the next component
+    }
+    invalid
 }
 
 fn compare_names(left: &[u16], right: &[u16]) -> Ordering {
@@ -167,20 +202,20 @@ fn name_error(path: &str) -> Option<virtual_file_transfer::Error> {
 
 #[derive(Clone, Debug)]
 pub(in crate::drag) struct Selection {
-    pub(in crate::drag) contents: Arc<PackageContents>,
+    pub(in crate::drag) listing: Arc<ContentListing>,
     pub(in crate::drag) index: usize,
     pub(in crate::drag) scope: ExtractionScope,
 }
 
 impl Selection {
     pub(super) fn validate(&self) -> Result<()> {
-        self.contents
+        self.listing
             .explorer_index
-            .check(&self.contents.items[self.index].path, self.scope)
+            .check(&self.listing.items[self.index].path, self.scope)
     }
 
     fn descendants(&self) -> Range<usize> {
-        let rows = &self.contents.items;
+        let rows = &self.listing.items;
         let row = &rows[self.index];
         if row.bytes.is_some() {
             return 0..0;
@@ -193,7 +228,7 @@ impl Selection {
 
     pub(super) fn count(&self) -> usize {
         let range = self.descendants();
-        let index = &self.contents.explorer_index;
+        let index = &self.listing.explorer_index;
         let in_range = |positions: &[usize]| {
             positions.partition_point(|&i| i < range.end)
                 - positions.partition_point(|&i| i < range.start)
@@ -206,7 +241,7 @@ impl Selection {
     }
 
     pub(super) fn entries(&self) -> Vec<Entry> {
-        let rows = &self.contents.items;
+        let rows = &self.listing.items;
         let root = &rows[self.index];
         let start = root.path.rfind('/').map_or(0, |i| i + 1);
         std::iter::once(root)
@@ -220,5 +255,49 @@ impl Selection {
                 bytes: row.bytes,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbis_cli::SilentProgress;
+
+    #[test]
+    fn component_lengths_are_measured_in_utf16_units_for_files_and_folders() {
+        let limit = format!("{}a", "😀".repeat(127));
+        let over = format!("{limit}a");
+        for bytes in [None, Some(1)] {
+            let row = |path: String| ContentPath {
+                path,
+                bytes,
+                scope: ExtractionScope::Filesystem,
+            };
+            assert!(invalid_root(&row(limit.clone())).is_none());
+            assert!(invalid_root(&row(over.clone())).unwrap().1.contains("255"));
+            let path = format!("{over}/empty");
+            let selected = row(path.clone());
+            let (root, _) = invalid_root(&selected).unwrap();
+            assert_eq!(root, if bytes.is_some() { &path } else { &over });
+        }
+    }
+
+    #[test]
+    fn deep_path_records_one_error_at_the_descriptor_length_boundary() {
+        let path = vec!["a"; 500].join("/");
+        let rows = [ContentPath {
+            path,
+            bytes: Some(0),
+            scope: ExtractionScope::Filesystem,
+        }];
+        let index = ExplorerIndex::index(&rows, &SilentProgress).unwrap();
+        assert_eq!(index.filesystem.0.len(), 1);
+        // 130 single-unit names and 129 separators exactly fill the descriptor.
+        let first_valid = vec!["a"; 371].join("/");
+        let last_invalid = first_valid.strip_suffix("/a").unwrap();
+        assert!(index.check(last_invalid, ExtractionScope::All).is_err());
+        assert!(index.check(&first_valid, ExtractionScope::All).is_ok());
+        assert!(index.check("a", ExtractionScope::All).is_err());
+        assert!(index.check("aa", ExtractionScope::All).is_ok());
     }
 }
