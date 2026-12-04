@@ -190,10 +190,10 @@ impl<P: ExtractProgress> ExtractProgress for StagingProgress<'_, P> {
     }
 }
 
-fn prepare_offer(item: Item) -> Result<(IDataObject, Transfer)> {
+fn prepare_offer(item: Item, ui: sync_progress::SourceUi) -> Result<(IDataObject, Transfer)> {
     item.selection.validate()?;
     let directory = tempfile::Builder::new().prefix("orbis-drag-").tempdir()?;
-    let session = Arc::new(Session::new(item.selection.clone()));
+    let session = Arc::new(Session::new(item.selection.clone(), ui));
     let (request, requests) = mpsc::channel();
     let staging = Arc::new(Staging {
         directory: directory.path().to_owned(),
@@ -250,7 +250,7 @@ pub fn begin(
         VK_RBUTTON
     };
     let held = || unsafe { GetAsyncKeyState(button.0.into()) < 0 };
-    let (offer, transfer) = prepare_offer(item)?;
+    let (offer, transfer) = prepare_offer(item, sync_progress::SourceUi::current())?;
     if !held() {
         return Err(
             "The mouse button was released before the drag started. Drag the item again.".into(),
