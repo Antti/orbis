@@ -1,10 +1,66 @@
 //! Publish staged output without replacing a concurrently created destination.
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::{
+    ffi::{OsStr, OsString},
     io,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
+
+/// Owns an opened destination directory, temporary filename, and final leaf
+/// filename for exclusive file publication, removing the temporary on drop.
+pub(crate) struct StagedNewFile {
+    parent: Dir,
+    temporary: String,
+    destination: OsString,
+}
+
+impl StagedNewFile {
+    pub(crate) fn new(parent: Dir, prefix: &str, destination: &OsStr) -> io::Result<Self> {
+        let destination = require_single_name(Path::new(destination))?.to_owned();
+        let temporary = format!("{prefix}{:032x}.tmp", fastrand::u128(..));
+        require_single_name(Path::new(&temporary))?;
+        Ok(Self {
+            parent,
+            temporary,
+            destination,
+        })
+    }
+
+    pub(crate) fn parent(&self) -> &Dir {
+        &self.parent
+    }
+
+    pub(crate) fn temporary(&self) -> &str {
+        &self.temporary
+    }
+
+    pub(crate) fn publish(self, checkpoint: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        publish_new_file(
+            &self.parent,
+            &self.temporary,
+            Path::new(&self.destination),
+            checkpoint,
+        )
+    }
+}
+
+impl Drop for StagedNewFile {
+    fn drop(&mut self) {
+        let _ = self.parent.remove_file(&self.temporary);
+    }
+}
+
+fn require_single_name(path: &Path) -> io::Result<&OsStr> {
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) if path.as_os_str() == name => Ok(name),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "publication requires a single filename within the target directory",
+        )),
+    }
+}
 
 /// Write a new JSON report beside its temporary file. Prefer exclusive rename
 /// and fall back to an exclusive copy on filesystems such as macOS exFAT.
@@ -17,24 +73,20 @@ pub fn save_new_json(destination: &Path, report: &impl serde::Serialize) -> io::
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let dir = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
-    let temporary = format!(".orbis-report-{:032x}.tmp", fastrand::u128(..));
+    let staged = StagedNewFile::new(dir, ".orbis-report-", name)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = dir.open_with(&temporary, &options)?;
-    let result = (|| {
-        let mut writer = io::BufWriter::new(&mut file);
-        serde_json::to_writer_pretty(&mut writer, report)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        drop(writer);
-        file.sync_all()?;
-        drop(file);
-        publish_new_file(&dir, &temporary, Path::new(name), || Ok(()))
-    })();
-    let _ = dir.remove_file(&temporary);
-    result
+    let mut file = staged.parent().open_with(staged.temporary(), &options)?;
+    let mut writer = io::BufWriter::new(&mut file);
+    serde_json::to_writer_pretty(&mut writer, report)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    drop(writer);
+    file.sync_all()?;
+    drop(file);
+    staged.publish(|| Ok(()))
 }
 
 /// Prefer atomic publication. Filesystems such as macOS exFAT reject exclusive
@@ -58,6 +110,8 @@ fn publish_file_with(
     mut checkpoint: impl FnMut() -> io::Result<()>,
     rename: impl FnOnce(&Dir, &str, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    require_single_name(Path::new(temporary))?;
+    let destination = Path::new(require_single_name(destination)?);
     checkpoint()?;
     match rename(parent, temporary, destination) {
         Err(error) if unsupported_publication(&error) => {}
@@ -381,7 +435,38 @@ pub(crate) fn file_identity(_file: &File) -> io::Result<(u64, u64)> {
     ))
 }
 
+#[cfg(unix)]
+pub(crate) fn path_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+pub(crate) fn path_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = std::fs::File::options()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    file_identity(&File::from_std(file))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn path_identity(_path: &Path) -> io::Result<(u64, u64)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "file identity unavailable",
+    ))
+}
+
 pub(crate) fn publish_new(parent: &Dir, temporary: &str, destination: &Path) -> io::Result<()> {
+    require_single_name(Path::new(temporary))?;
+    let destination = Path::new(require_single_name(destination)?);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         rustix::fs::renameat_with(
@@ -791,5 +876,74 @@ mod tests {
             .is_err()
         );
         assert!(!dir.try_exists("final").unwrap());
+    }
+
+    #[test]
+    fn publication_rejects_nested_and_special_paths() {
+        let (_temp, dir) = setup();
+        dir.create_dir("sub").unwrap();
+        for bad in ["sub/final", "final/", ".", "..", "", "/final"] {
+            assert_eq!(
+                publish_new(&dir, "staged", Path::new(bad))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "publish_new accepted destination {bad:?}"
+            );
+            assert_eq!(
+                publish_file_with(&dir, "staged", Path::new(bad), || Ok(()), unsupported)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "publish_file_with accepted destination {bad:?}"
+            );
+            assert_eq!(
+                StagedNewFile::new(dir.try_clone().unwrap(), ".tmp-", OsStr::new(bad))
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "StagedNewFile accepted destination {bad:?}"
+            );
+        }
+        assert_eq!(
+            publish_new(&dir, "sub/staged", Path::new("final"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            StagedNewFile::new(dir.try_clone().unwrap(), "sub/.tmp-", OsStr::new("final"))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!dir.try_exists("sub/final").unwrap());
+    }
+
+    #[test]
+    fn staged_new_file_publishes_and_cleans_up_temporary_on_drop() {
+        let (_temp, dir) = setup();
+        let staged = StagedNewFile::new(
+            dir.try_clone().unwrap(),
+            ".orbis-test-",
+            OsStr::new("abandoned"),
+        )
+        .unwrap();
+        let temp_name = staged.temporary().to_owned();
+        staged.parent().write(&temp_name, b"PARTIAL").unwrap();
+        drop(staged);
+        assert!(!dir.try_exists(&temp_name).unwrap());
+        assert!(!dir.try_exists("abandoned").unwrap());
+
+        let staged =
+            StagedNewFile::new(dir.try_clone().unwrap(), ".orbis-test-", OsStr::new("done"))
+                .unwrap();
+        let temp_name = staged.temporary().to_owned();
+        staged.parent().write(&temp_name, b"COMPLETE").unwrap();
+        staged.publish(|| Ok(())).unwrap();
+        assert!(!dir.try_exists(&temp_name).unwrap());
+        assert_eq!(dir.read("done").unwrap(), b"COMPLETE");
     }
 }

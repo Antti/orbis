@@ -1514,3 +1514,175 @@ fn resume_keeps_the_validated_parent_when_its_path_is_replaced() {
     let verified = install::verify_directory(&moved.join("merged"), SilentProgress).unwrap();
     assert!(verified.complete && verified.issues.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn resume_refuses_symlinked_subdirectory_during_copy() {
+    use std::os::unix::fs::symlink;
+
+    struct SwapSubdir {
+        subdir: PathBuf,
+        outside: PathBuf,
+        swapped: AtomicBool,
+    }
+    impl ExtractProgress for SwapSubdir {
+        fn phase(&self, phase: &str) {
+            if phase == "Resuming merged export" && !self.swapped.swap(true, Ordering::SeqCst) {
+                fs::remove_dir_all(&self.subdir).unwrap();
+                symlink(&self.outside, &self.subdir).unwrap();
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("resumable");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+
+    let error = resume_export(
+        &base,
+        &out,
+        SwapSubdir {
+            subdir: out.join("sce_sys"),
+            outside: outside.clone(),
+            swapped: AtomicBool::new(false),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("directory"),
+        "unexpected error: {error}"
+    );
+    assert!(!outside.join("param.sfo").exists());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
+fn resume_preview_and_run_recover_from_leftover_staging_temporaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("resumable");
+    resume_export(&base, &out, SilentProgress).unwrap();
+
+    // Simulate an interrupted export that crashed mid-copy and mid-manifest write.
+    let manifest_path = out.join(super::super::directory::MANIFEST);
+    let mut manifest: super::super::directory::ExportManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.complete = false;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::remove_file(out.join("sce_sys/param.sfo")).unwrap();
+
+    let root_tmp = out.join(".orbis-resume-0123456789abcdef0123456789abcdef.tmp");
+    let nested_tmp = out.join("sce_sys/.orbis-resume-fedcba9876543210fedcba9876543210.tmp");
+    let manifest_tmp = out.join(".write-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp");
+    fs::write(&root_tmp, b"PARTIAL ROOT").unwrap();
+    fs::write(&nested_tmp, b"PARTIAL NESTED").unwrap();
+    fs::write(&manifest_tmp, b"PARTIAL MANIFEST").unwrap();
+
+    // Strict directory verification still reports leftover temporary files.
+    let report = install::verify_directory(&out, SilentProgress).unwrap();
+    assert!(!report.complete);
+    assert!(report.issues.iter().any(|issue| {
+        issue.kind == super::super::directory::DirectoryIssueKind::Unexpected
+            && issue.path.ends_with(".tmp")
+    }));
+
+    // Preview succeeds without deleting the leftover temporaries.
+    let preview = ExportPreview::new(&base, &out, true, SilentProgress).unwrap();
+    let resume = preview.resume_plan().unwrap();
+    assert_eq!(resume.remaining_files, 1);
+    assert!(root_tmp.exists() && nested_tmp.exists() && manifest_tmp.exists());
+
+    // Resuming cleans up the leftover temporaries and completes cleanly.
+    preview.export(SilentProgress).unwrap();
+    assert!(!root_tmp.exists() && !nested_tmp.exists() && !manifest_tmp.exists());
+    let verified = install::verify_directory(&out, SilentProgress).unwrap();
+    assert!(verified.complete && verified.issues.is_empty());
+}
+
+#[test]
+fn resume_rejects_invalid_symlink_directory_and_completed_temporaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("resumable");
+    resume_export(&base, &out, SilentProgress).unwrap();
+
+    // Completed exports must refuse even well-formed resume temporaries.
+    let valid_name = ".orbis-resume-0123456789abcdef0123456789abcdef.tmp";
+    fs::write(out.join(valid_name), b"LEFTOVER").unwrap();
+    assert!(resume_export(&base, &out, SilentProgress).is_err());
+    fs::remove_file(out.join(valid_name)).unwrap();
+
+    // Mark export incomplete for the remaining conflict checks.
+    let manifest_path = out.join(super::super::directory::MANIFEST);
+    let mut manifest: super::super::directory::ExportManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.complete = false;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::remove_file(out.join("sce_sys/param.sfo")).unwrap();
+
+    // Reject non-matching temporary names and nested manifest temporaries.
+    for bad in [
+        ".orbis-resume-short.tmp",
+        ".orbis-resume-0123456789ABCDEF0123456789ABCDEF.tmp",
+        "sce_sys/.write-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp",
+        "unexpected.tmp",
+    ] {
+        let path = out.join(bad);
+        fs::write(&path, b"BAD").unwrap();
+        let error = resume_export(&base, &out, SilentProgress).unwrap_err();
+        assert!(error.to_string().contains("unexpected"), "{bad}: {error}");
+        fs::remove_file(&path).unwrap();
+    }
+
+    // Reject a directory with a resume temporary filename.
+    fs::create_dir(out.join(valid_name)).unwrap();
+    let error = resume_export(&base, &out, SilentProgress).unwrap_err();
+    assert!(error.to_string().contains("unexpected"), "{error}");
+    fs::remove_dir(out.join(valid_name)).unwrap();
+
+    // Reject a symlink with a resume temporary filename without touching its target.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = temp.path().join("keep.txt");
+        fs::write(&outside, b"KEEP").unwrap();
+        symlink(&outside, out.join(valid_name)).unwrap();
+        let error = resume_export(&base, &out, SilentProgress).unwrap_err();
+        assert!(error.to_string().contains("unexpected"), "{error}");
+        assert_eq!(fs::read(&outside).unwrap(), b"KEEP");
+        fs::remove_file(out.join(valid_name)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn export_succeeds_under_execute_only_ancestor_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let restricted = temp.path().join("search-only");
+    let writable = restricted.join("writable");
+    fs::create_dir_all(&writable).unwrap();
+    let _guard = RestorePermissions(restricted.clone());
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o111)).unwrap();
+
+    let staged = writable.join("staged");
+    let resumed = writable.join("resumed");
+    export_merged(&base, &staged, SilentProgress).unwrap();
+    resume_export(&base, &resumed, SilentProgress).unwrap();
+
+    let verified_staged = install::verify_directory(&staged, SilentProgress).unwrap();
+    assert!(verified_staged.complete && verified_staged.issues.is_empty());
+    let verified_resumed = install::verify_directory(&resumed, SilentProgress).unwrap();
+    assert!(verified_resumed.complete && verified_resumed.issues.is_empty());
+}

@@ -287,6 +287,20 @@ pub(super) fn require_directory(dir: &Dir, path: impl AsRef<Path>) -> Result<()>
     }
     Ok(())
 }
+pub(super) fn open_checked_dir(root: &Dir, path: &Path) -> Result<Dir> {
+    let mut dir = root.try_clone()?;
+    for part in path.components() {
+        if part == std::path::Component::CurDir {
+            continue;
+        }
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return Err(invalid("invalid installation directory path"));
+        }
+        require_directory(&dir, part.as_os_str())?;
+        dir = dir.open_dir(part.as_os_str())?;
+    }
+    Ok(dir)
+}
 fn require_file(dir: &Dir, path: impl AsRef<Path>) -> Result<()> {
     if !dir.symlink_metadata(path)?.is_file() {
         return Err(invalid("expected a regular file, not a symlink"));

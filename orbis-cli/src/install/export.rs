@@ -3,7 +3,9 @@ use super::{GameTarget, OpenedExport, Result, directory::ExportManifest, invalid
 use crate::inventory::FileRecord;
 use crate::{
     ExtractError, ExtractProgress,
-    fs_output::{copy_new_directory, directory_identity, publish_new, unsupported_publication},
+    fs_output::{
+        copy_new_directory, directory_identity, path_identity, publish_new, unsupported_publication,
+    },
 };
 use cap_std::{ambient_authority, fs::Dir, fs::OpenOptions};
 use sha2::{Digest, Sha256};
@@ -434,9 +436,13 @@ fn destination(
                 "export output must be outside the base, update, and installation state",
             ));
         }
-        for ancestor in parent.ancestors() {
-            let ancestor = Dir::open_ambient_dir(ancestor, ambient_authority())?;
-            if sources.contains(&directory_identity(&ancestor)?) {
+        if sources.contains(&directory_identity(&dir)?) {
+            return Err(invalid(
+                "export output must be outside the base, update, and installation state",
+            ));
+        }
+        for ancestor in parent.ancestors().skip(1) {
+            if !ancestor.as_os_str().is_empty() && sources.contains(&path_identity(ancestor)?) {
                 return Err(invalid(
                     "export output must be outside the base, update, and installation state",
                 ));
