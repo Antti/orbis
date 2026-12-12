@@ -3,14 +3,16 @@ use super::{GameTarget, OpenedExport, Result, directory::ExportManifest, invalid
 use crate::inventory::FileRecord;
 use crate::{
     ExtractError, ExtractProgress,
-    fs_output::{copy_new_directory, directory_identity, publish_new, unsupported_publication},
+    fs_output::{
+        copy_new_directory, directory_identity, path_identity, publish_new, unsupported_publication,
+    },
 };
 use cap_std::{ambient_authority, fs::Dir, fs::OpenOptions};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +20,8 @@ use std::{
 mod plan;
 use plan::PreparedExport;
 
+#[path = "export_recovery.rs"]
+mod recovery;
 #[path = "export_resume.rs"]
 mod resume;
 
@@ -124,8 +128,14 @@ fn prepare_preview(
     if resume && storage::exists(&destination.parent, &destination.name)? {
         prepared.verify_update(progress)?;
         let manifest = prepared.source_manifest(progress)?;
-        let remaining = resume::inspect_remaining(&manifest, &destination, progress)?;
-        let work = remaining.work(&manifest);
+        let remaining = resume::inspect_remaining(
+            &prepared,
+            &manifest,
+            &destination,
+            location.root.as_ref(),
+            progress,
+        )?;
+        let work = remaining.work;
         let estimate = ExportEstimate {
             plan: prepared.preview(remaining.filesystem),
             resume: Some(work),
@@ -180,6 +190,22 @@ impl ExportPreview {
 
     pub fn resume_plan(&self) -> Option<&ResumePlan> {
         self.estimate.resume.as_ref()
+    }
+
+    /// Return the verification made during this operation. A resumable export
+    /// verifies the tree before committing; a staged export verifies after publication.
+    pub fn export_and_verify(
+        &self,
+        progress: impl ExtractProgress,
+    ) -> Result<(ExportReport, super::DirectoryReport)> {
+        let mut exported = self.export(&progress)?;
+        let verification = exported.finish_verification(&progress).map_err(|source| {
+            super::InstallError::ExportVerification {
+                output: exported.report().destination.clone(),
+                source: Box::new(source),
+            }
+        })?;
+        Ok((exported.into_report(), verification))
     }
 
     /// Revalidate under the install lock, then copy the approved content.
@@ -299,8 +325,19 @@ fn export_impl<P: ExtractProgress>(
         }
         base.validate_complete_export(&progress)?;
         if resume {
-            let (dir, manifest) = resume::run(&prepared, &destination, manifest, &progress)?;
-            return Ok(ExportedDirectory::new(prepared.report, dir, manifest));
+            let (dir, manifest, verification) = resume::run(
+                &prepared,
+                &destination,
+                location.manager()?,
+                manifest,
+                &progress,
+            )?;
+            return Ok(ExportedDirectory::resumed(
+                prepared.report,
+                dir,
+                manifest,
+                verification,
+            ));
         }
     }
     prepared
@@ -434,9 +471,13 @@ fn destination(
                 "export output must be outside the base, update, and installation state",
             ));
         }
-        for ancestor in parent.ancestors() {
-            let ancestor = Dir::open_ambient_dir(ancestor, ambient_authority())?;
-            if sources.contains(&directory_identity(&ancestor)?) {
+        if sources.contains(&directory_identity(&dir)?) {
+            return Err(invalid(
+                "export output must be outside the base, update, and installation state",
+            ));
+        }
+        for ancestor in parent.ancestors().skip(1) {
+            if !ancestor.as_os_str().is_empty() && sources.contains(&path_identity(ancestor)?) {
                 return Err(invalid(
                     "export output must be outside the base, update, and installation state",
                 ));
@@ -527,6 +568,21 @@ fn copy_file(
     target_path: &str,
     progress: &impl ExtractProgress,
 ) -> Result<FileRecord> {
+    let mut output =
+        destination.open_with(target_path, OpenOptions::new().write(true).create_new(true))?;
+    let record = copy_into_file(source, entry, expected, &mut output, progress, |_| Ok(()))?;
+    output.sync_all()?;
+    Ok(record)
+}
+
+fn copy_into_file(
+    source: &Dir,
+    entry: &Entry,
+    expected: Option<&FileRecord>,
+    output: &mut cap_std::fs::File,
+    progress: &impl ExtractProgress,
+    created: impl FnOnce(&cap_std::fs::File) -> io::Result<()>,
+) -> Result<FileRecord> {
     if !source.symlink_metadata(&entry.path)?.is_file() {
         return Err(invalid(format!(
             "source is no longer a regular file: {}",
@@ -542,16 +598,12 @@ fn copy_file(
         )));
     }
     let mut buffer = vec![0; 1024 * 1024];
-    let mut output =
-        destination.open_with(target_path, OpenOptions::new().write(true).create_new(true))?;
     let mut hash = Sha256::new();
     let mut bytes = 0;
+    let mut on_first = Some(created);
     loop {
         check_cancelled(progress)?;
         let n = input.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
         bytes += n as u64;
         if bytes > entry.bytes {
             return Err(invalid(format!(
@@ -559,7 +611,10 @@ fn copy_file(
                 entry.path
             )));
         }
-        output.write_all(&buffer[..n])?;
+        crate::fs_output::write_chunk(output, &buffer[..n], &mut on_first)?;
+        if n == 0 {
+            break;
+        }
         hash.update(&buffer[..n]);
         progress.bytes_processed(n as u64);
     }
@@ -579,7 +634,6 @@ fn copy_file(
             entry.path
         )));
     }
-    output.sync_all()?;
     Ok(FileRecord {
         path: entry.path.clone(),
         bytes,

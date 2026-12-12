@@ -9,6 +9,7 @@ pub struct ExportedDirectory {
     report: ExportReport,
     dir: Dir,
     manifest: ExportManifest,
+    completion: Option<DirectoryReport>,
 }
 
 impl ExportedDirectory {
@@ -17,6 +18,39 @@ impl ExportedDirectory {
             report,
             dir,
             manifest,
+            completion: None,
+        }
+    }
+
+    pub(super) fn resumed(
+        report: ExportReport,
+        dir: Dir,
+        manifest: ExportManifest,
+        verification: DirectoryReport,
+    ) -> Self {
+        Self {
+            report,
+            dir,
+            manifest,
+            completion: Some(verification),
+        }
+    }
+
+    // Only the immediate export-and-verify operation can reuse the scan. Public
+    // verify() must always catch changes made after the caller received a receipt.
+    pub(super) fn finish_verification(
+        &mut self,
+        progress: &impl ExtractProgress,
+    ) -> Result<DirectoryReport> {
+        if let Some(report) = self.completion.take() {
+            VerificationTarget::Published(&self.report.destination).check_destination(
+                &self.dir,
+                &self.manifest,
+                progress,
+            )?;
+            Ok(report)
+        } else {
+            self.verify(progress)
         }
     }
 

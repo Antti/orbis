@@ -306,28 +306,6 @@ pub struct Failure {
     pub details: String,
 }
 
-#[derive(Debug)]
-struct ExportVerificationError {
-    output: PathBuf,
-    source: install::InstallError,
-}
-
-impl std::fmt::Display for ExportVerificationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Export created at {}, but verification did not finish. Resume and verify before using it.",
-            self.output.display()
-        )
-    }
-}
-
-impl Error for ExportVerificationError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
 impl Failure {
     pub fn from_error(error: &(dyn Error + 'static)) -> Self {
         let mut parts = Vec::new();
@@ -513,15 +491,9 @@ fn preview_update(
 }
 
 fn export(preview: &install::ExportPreview, progress: &impl ExtractProgress) -> Result<Outcome> {
-    let exported = preview.export(progress)?;
-    let checked = exported
-        .verify(progress)
-        .map_err(|source| ExportVerificationError {
-            output: exported.report().destination.clone(),
-            source,
-        })?;
+    let (exported, checked) = preview.export_and_verify(progress)?;
     Ok(Outcome::ExportVerified {
-        export: CheckedExport::Created(exported.into_report()),
+        export: CheckedExport::Created(exported),
         report: checked,
     })
 }

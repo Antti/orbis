@@ -109,13 +109,17 @@ fn pad_export_manifest(folder: &Path) -> u64 {
     data.len() as u64
 }
 
+fn export_test_directory(local: &Path) -> tempfile::TempDir {
+    let volume = std::env::var_os("ORBIS_TEST_EXPORT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local.to_owned());
+    tempfile::tempdir_in(volume).unwrap()
+}
+
 #[test]
 fn recreated_export_requires_a_fresh_selection_on_configured_external_filesystem() {
     let local = tempfile::tempdir().unwrap();
-    let volume = std::env::var_os("ORBIS_TEST_EXPORT_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| local.path().to_owned());
-    let work = tempfile::tempdir_in(volume).unwrap();
+    let work = export_test_directory(local.path());
     let selected = work.path().join("game");
     let base = base_game(local.path());
     let restore_copy = || resume_export(&base, &selected, SilentProgress).unwrap();
@@ -1513,4 +1517,713 @@ fn resume_keeps_the_validated_parent_when_its_path_is_replaced() {
     assert_eq!(fs::read(parent.join("keep")).unwrap(), b"KEEP");
     let verified = install::verify_directory(&moved.join("merged"), SilentProgress).unwrap();
     assert!(verified.complete && verified.issues.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_refuses_symlinked_subdirectory_during_copy() {
+    use std::os::unix::fs::symlink;
+
+    struct SwapSubdir {
+        subdir: PathBuf,
+        outside: PathBuf,
+        swapped: AtomicBool,
+    }
+    impl ExtractProgress for SwapSubdir {
+        fn phase(&self, phase: &str) {
+            if phase == "Resuming merged export" && !self.swapped.swap(true, Ordering::SeqCst) {
+                fs::remove_dir_all(&self.subdir).unwrap();
+                symlink(&self.outside, &self.subdir).unwrap();
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("resumable");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+
+    let error = resume_export(
+        &base,
+        &out,
+        SwapSubdir {
+            subdir: out.join("sce_sys"),
+            outside: outside.clone(),
+            swapped: AtomicBool::new(false),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("directory"),
+        "unexpected error: {error}"
+    );
+    assert!(!outside.join("param.sfo").exists());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[derive(Default)]
+struct CountResumeScans(std::sync::atomic::AtomicUsize);
+
+impl ExtractProgress for CountResumeScans {
+    fn phase(&self, name: &str) {
+        if name == "Verifying exported files" {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        assert_ne!(name, "Resuming merged export");
+    }
+}
+
+#[test]
+fn completed_resume_checks_once_without_rewriting_the_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    resume_export(&base, &out, SilentProgress).unwrap();
+    let path = out.join(install::directory::MANIFEST);
+    pad_export_manifest(&out);
+    let original = fs::read(&path).unwrap();
+    let preview = ExportPreview::new(&base, &out, true, SilentProgress).unwrap();
+    assert_eq!(preview.plan().filesystem.required_free_bytes, 0);
+    let scans = CountResumeScans::default();
+    let (report, verified) = preview.export_and_verify(&scans).unwrap();
+    assert!(verified.complete && verified.issues.is_empty());
+    assert_eq!(verified.checked_files, report.files);
+    assert_eq!(scans.0.load(Ordering::Relaxed), 1);
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn resume_after_cancellation_during_final_scan_only_commits_the_marker() {
+    #[derive(Default)]
+    struct CancelScan(AtomicBool);
+    impl ExtractProgress for CancelScan {
+        fn phase(&self, name: &str) {
+            if name == "Verifying exported files" {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let error = resume_export(&base, &out, CancelScan::default()).unwrap_err();
+    assert!(error.is_cancelled());
+    let before = install::verify_directory(&out, SilentProgress).unwrap();
+    assert!(!before.complete && before.issues.is_empty());
+    let scans = CountResumeScans::default();
+    let preview = ExportPreview::new(&base, &out, true, SilentProgress).unwrap();
+    let (_, verified) = preview.export_and_verify(&scans).unwrap();
+    assert_eq!(scans.0.load(Ordering::Relaxed), 1);
+    assert!(verified.complete && verified.issues.is_empty());
+    assert_eq!(verified.checked_files, before.checked_files);
+    assert!(
+        install::verify_directory(&out, SilentProgress)
+            .unwrap()
+            .complete
+    );
+    let location = storage::Layout::open(&base).unwrap();
+    let dir = Dir::open_ambient_dir(&out, ambient_authority()).unwrap();
+    let journal = recovery::Journal::new(location.manager().unwrap(), &dir).unwrap();
+    assert!(journal.read().unwrap().is_none());
+}
+
+#[test]
+fn completed_resume_repairs_a_missing_empty_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    fs::create_dir(base.join("empty")).unwrap();
+    let out = temp.path().join("out");
+    resume_export(&base, &out, SilentProgress).unwrap();
+    fs::remove_dir(out.join("empty")).unwrap();
+    resume_export(&base, &out, SilentProgress).unwrap();
+    assert!(out.join("empty").is_dir());
+}
+
+#[test]
+fn completed_resume_rejects_manifest_changes_during_the_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    resume_export(&base, &out, SilentProgress).unwrap();
+    let manifest = out.join(install::directory::MANIFEST);
+    let replace = || fs::write(&manifest, b"USER EDIT").unwrap();
+    let progress = DuringManifestRead::new(
+        "Verifying exported files",
+        ManifestReadAction::Replace(&replace),
+    );
+    assert!(resume_export(&base, &out, progress).is_err());
+    assert_eq!(fs::read(manifest).unwrap(), b"USER EDIT");
+}
+
+// Recreate the durable state of a forced exit without leaking a live handle.
+fn interrupted_copy(base: &Path, out: &Path, fallback: bool) -> PathBuf {
+    use recovery::{Checkpoint, Journal};
+    let target = "sce_sys/param.sfo";
+    resume_export(base, out, SilentProgress).unwrap();
+    let manifest_path = out.join(install::directory::MANIFEST);
+    let mut manifest: ExportManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.complete = false;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let contents = fs::read(base.join(target)).unwrap();
+    let prefix = &contents[..contents.len() / 2];
+    fs::remove_file(out.join(target)).unwrap();
+    let temporary = ".orbis-resume-0123456789abcdef0123456789abcdef.tmp";
+    let path = format!("sce_sys/{temporary}");
+    let dir = Dir::open_ambient_dir(out, ambient_authority()).unwrap();
+    dir.write(&path, if fallback { &contents } else { prefix })
+        .unwrap();
+    let mut checkpoint = Checkpoint::staged(target, temporary, &dir.open(&path).unwrap()).unwrap();
+    if fallback {
+        dir.write(target, prefix).unwrap();
+        checkpoint.fallback(&dir.open(target).unwrap()).unwrap();
+    }
+    let location = storage::Layout::open_for_write(base).unwrap();
+    Journal::new(location.manager().unwrap(), &dir)
+        .unwrap()
+        .record(&checkpoint)
+        .unwrap();
+    out.join(path)
+}
+
+#[test]
+fn resume_rechecks_the_manifest_before_each_recovery_removal() {
+    struct EditManifest {
+        path: PathBuf,
+        phase: &'static str,
+        skip: usize,
+        count: std::sync::atomic::AtomicUsize,
+    }
+    impl ExtractProgress for EditManifest {
+        fn phase(&self, name: &str) {
+            if name == self.phase && self.count.fetch_add(1, Ordering::Relaxed) == self.skip {
+                fs::write(&self.path, b"USER EDIT").unwrap();
+            }
+        }
+    }
+    for (phase, skip) in [
+        ("Checking interrupted export file", 0),
+        ("Rechecking interrupted export file", 0),
+        ("Rechecking interrupted export file", 1),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = base_game(temp.path());
+        let out = temp.path().join("out");
+        let stage = interrupted_copy(&base, &out, true);
+        let target = out.join("sce_sys/param.sfo");
+        let manifest = out.join(install::directory::MANIFEST);
+        let original = fs::read(&manifest).unwrap();
+        let edited = EditManifest {
+            path: manifest.clone(),
+            phase,
+            skip,
+            count: Default::default(),
+        };
+        assert!(resume_export(&base, &out, edited).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), b"USER EDIT");
+        assert!(stage.is_file());
+        assert_eq!(target.exists(), skip == 0);
+        fs::write(&manifest, original).unwrap();
+        resume_export(&base, &out, SilentProgress).unwrap();
+        assert!(!stage.exists() && target.is_file());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_stops_if_the_destination_moves_during_recovery() {
+    struct MoveOutput(PathBuf, PathBuf);
+    impl ExtractProgress for MoveOutput {
+        fn phase(&self, name: &str) {
+            if name == "Rechecking interrupted export file" && !self.1.exists() {
+                fs::rename(&self.0, &self.1).unwrap();
+                fs::create_dir(&self.0).unwrap();
+                fs::write(self.0.join("keep"), b"USER FILE").unwrap();
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let moved = temp.path().join("moved");
+    let stage = interrupted_copy(&base, &out, true);
+    let error = resume_export(&base, &out, MoveOutput(out.clone(), moved.clone())).unwrap_err();
+    assert!(
+        error.to_string().contains("export destination changed"),
+        "{error}"
+    );
+    assert!(moved.join("sce_sys/param.sfo").is_file());
+    assert!(moved.join(stage.strip_prefix(&out).unwrap()).is_file());
+    assert_eq!(fs::read(out.join("keep")).unwrap(), b"USER FILE");
+}
+
+#[test]
+fn resume_retries_failed_partial_cleanup_on_a_configured_external_filesystem() {
+    use crate::fs_output::PublicationOps;
+    struct CancelAfterFirstWrite(PathBuf);
+    impl ExtractProgress for CancelAfterFirstWrite {
+        fn is_cancelled(&self) -> bool {
+            fs::File::open(&self.0)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|m| m.len() > 0)
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let contents = vec![0x42; 2 * 1024 * 1024];
+    fs::write(base.join("base.txt"), &contents).unwrap();
+    let destination = export_test_directory(temp.path());
+    let out = destination.path().join("out");
+    let target = out.join("base.txt");
+    fs::create_dir(&out).unwrap();
+    let root = Dir::open_ambient_dir(&out, ambient_authority()).unwrap();
+    {
+        let location = storage::Layout::open_for_write(&base).unwrap();
+        let journal = recovery::Journal::new(location.manager().unwrap(), &root).unwrap();
+        let prepared = PreparedExport::new(&location, None, out.clone(), &SilentProgress).unwrap();
+        let manifest = prepared.source_manifest(&SilentProgress).unwrap();
+        storage::write_json(&root, install::directory::MANIFEST, &manifest).unwrap();
+        let record = manifest
+            .files
+            .iter()
+            .find(|f| f.path == "base.txt")
+            .unwrap();
+        let ops = PublicationOps {
+            rename: |_, _, _| Err(io::ErrorKind::Unsupported.into()),
+            remove_partial: |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+            ..PublicationOps::SYSTEM
+        };
+        let error = resume::copy_missing(
+            &prepared,
+            &root,
+            record,
+            &journal,
+            &CancelAfterFirstWrite(target.clone()),
+            ops,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, install::InstallError::Io { source } if source.to_string().contains("partial destination"))
+        );
+        assert!(journal.read().unwrap().is_some());
+    }
+    let stage = fs::read_dir(&out)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(recovery::PREFIX)
+        })
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(&stage).unwrap(), contents);
+    assert_eq!(fs::read(&target).unwrap(), &contents[..1024 * 1024]);
+    resume_export(&base, &out, SilentProgress).unwrap();
+    assert_eq!(fs::read(target).unwrap(), contents);
+    assert!(!stage.exists());
+    let report = install::verify_directory(&out, SilentProgress).unwrap();
+    assert!(report.complete && report.issues.is_empty());
+}
+
+#[test]
+fn resume_recovers_owned_staging_without_writing_during_preview() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("resumable");
+    let staged = interrupted_copy(&base, &out, false);
+    // Interrupted checkpoint writes are private to the manager.
+    let location = storage::Layout::open(&base).unwrap();
+    let manager = location.manager().unwrap();
+    manager
+        .write(".write-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp", b"partial")
+        .unwrap();
+    let dir = Dir::open_ambient_dir(&out, ambient_authority()).unwrap();
+    let journal = recovery::Journal::new(manager, &dir).unwrap();
+    let report = install::verify_directory(&out, SilentProgress).unwrap();
+    assert!(!report.complete);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == install::DirectoryIssueKind::Unexpected)
+    );
+    let preview = ExportPreview::new(&base, &out, true, SilentProgress).unwrap();
+    assert_eq!(preview.resume_plan().unwrap().remaining_files, 1);
+    assert!(staged.is_file() && journal.read().unwrap().is_some());
+    preview.export(SilentProgress).unwrap();
+    assert!(!staged.exists() && journal.read().unwrap().is_none());
+    let verified = install::verify_directory(&out, SilentProgress).unwrap();
+    assert!(verified.complete && verified.issues.is_empty());
+}
+
+#[test]
+fn resumes_after_process_exit_on_a_configured_external_filesystem() {
+    // Exit in a child so neither StagedNewFile::drop nor Rust unwinding runs.
+    const CHILD: &str = "ORBIS_TEST_EXIT_DURING_RESUME";
+    if let Some(root) = std::env::var_os(CHILD) {
+        struct Stop(AtomicBool);
+        impl ExtractProgress for Stop {
+            fn phase(&self, phase: &str) {
+                self.0
+                    .store(phase == "Resuming merged export", Ordering::Relaxed);
+            }
+            fn bytes_processed(&self, _: u64) {
+                if self.0.load(Ordering::Relaxed) {
+                    std::process::exit(79);
+                }
+            }
+        }
+        let root = PathBuf::from(root);
+        resume_export(
+            &root.join("CUSA00000"),
+            &root.join("out"),
+            Stop(false.into()),
+        )
+        .unwrap();
+        panic!("expected interruption during copy");
+    }
+    let local = tempfile::tempdir().unwrap();
+    let work = export_test_directory(local.path());
+    let base = base_game(work.path());
+    fs::write(base.join("base.txt"), vec![42; 2 * 1024 * 1024]).unwrap();
+    let out = work.path().join("out");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("resumes_after_process_exit_on_a_configured_external_filesystem")
+        .env(CHILD, work.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(79));
+    let partial = install::verify_directory(&out, SilentProgress).unwrap();
+    assert!(!partial.complete);
+    assert!(
+        partial
+            .issues
+            .iter()
+            .any(|issue| issue.path.starts_with(recovery::PREFIX))
+    );
+    resume_export(&base, &out, SilentProgress).unwrap();
+    let verified = install::verify_directory(&out, SilentProgress).unwrap();
+    assert!(verified.complete && verified.issues.is_empty());
+}
+
+#[test]
+fn recovers_interrupted_copies_on_a_configured_external_filesystem() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = export_test_directory(source.path());
+    let base = base_game(source.path());
+    for fallback in [false, true] {
+        let out = destination.path().join(format!("recovery-{fallback}"));
+        let stage = interrupted_copy(&base, &out, fallback);
+        resume_export(&base, &out, SilentProgress).unwrap();
+        assert!(!stage.exists());
+        let report = install::verify_directory(&out, SilentProgress).unwrap();
+        assert!(report.complete && report.issues.is_empty());
+    }
+}
+
+#[test]
+fn retries_failed_stage_cleanup_on_a_configured_external_filesystem() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = export_test_directory(source.path());
+    let base = base_game(source.path());
+    let out = destination.path().join("out");
+    let stage = interrupted_copy(&base, &out, true);
+    let target = out.join("sce_sys/param.sfo");
+    // The fallback copy finished, but unlinking the original stage failed.
+    fs::write(&target, fs::read(&stage).unwrap()).unwrap();
+    let preview = ExportPreview::new(&base, &out, true, SilentProgress).unwrap();
+    assert_eq!(preview.resume_plan().unwrap().remaining_files, 0);
+    assert!(stage.is_file());
+    let (_, report) = preview.export_and_verify(SilentProgress).unwrap();
+    assert!(report.complete && report.issues.is_empty());
+    assert!(!stage.exists());
+    assert_eq!(
+        fs::read(target).unwrap(),
+        fs::read(base.join("sce_sys/param.sfo")).unwrap()
+    );
+}
+
+#[test]
+fn resume_preserves_changed_target_when_its_stage_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let stage = interrupted_copy(&base, &out, true);
+    let path = out.join("sce_sys/param.sfo");
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(stage).unwrap();
+    assert!(resume_export(&base, &out, SilentProgress).is_err());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn resume_preserves_a_replaced_stage_even_when_its_bytes_match() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let staged = interrupted_copy(&base, &out, false);
+    let saved = temp.path().join("saved");
+    fs::rename(&staged, &saved).unwrap();
+    fs::copy(&saved, &staged).unwrap();
+    assert!(ExportPreview::new(&base, &out, true, SilentProgress).is_err());
+    assert!(resume_export(&base, &out, SilentProgress).is_err());
+    assert_eq!(fs::read(staged).unwrap(), fs::read(saved).unwrap());
+}
+
+#[test]
+fn resume_preserves_unowned_empty_and_matching_prefix_destinations() {
+    for fallback in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = base_game(temp.path());
+        let out = temp.path().join("out");
+        let stage = interrupted_copy(&base, &out, fallback);
+        let path = out.join("sce_sys/param.sfo");
+        let source = fs::read(base.join("sce_sys/param.sfo")).unwrap();
+        if fallback {
+            fs::rename(&path, temp.path().join("saved")).unwrap();
+        } else {
+            fs::write(&stage, &source).unwrap();
+        }
+        for bytes in [&source[..0], &source[..4]] {
+            fs::write(&path, bytes).unwrap();
+            assert!(resume_export(&base, &out, SilentProgress).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(stage.exists());
+        }
+    }
+}
+
+#[test]
+fn resume_cancels_between_cleanup_steps_then_retries() {
+    struct StopAfterRemoval(PathBuf);
+    impl ExtractProgress for StopAfterRemoval {
+        fn is_cancelled(&self) -> bool {
+            !self.0.exists()
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let stage = interrupted_copy(&base, &out, true);
+    let target = out.join("sce_sys/param.sfo");
+    let error = resume_export(&base, &out, StopAfterRemoval(target.clone())).unwrap_err();
+    assert!(error.is_cancelled());
+    assert!(stage.exists() && !target.exists());
+    resume_export(&base, &out, SilentProgress).unwrap();
+    assert!(!stage.exists());
+    assert_eq!(
+        fs::read(target).unwrap(),
+        fs::read(base.join("sce_sys/param.sfo")).unwrap()
+    );
+}
+
+#[test]
+fn resume_preserves_same_size_edits_between_cleanup_steps() {
+    struct EditStage {
+        stage: PathBuf,
+        target: PathBuf,
+        edited: AtomicBool,
+    }
+    impl ExtractProgress for EditStage {
+        fn is_cancelled(&self) -> bool {
+            if !self.target.exists() && !self.edited.swap(true, Ordering::Relaxed) {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.stage)
+                    .unwrap();
+                let modified = file.metadata().unwrap().modified().unwrap();
+                file.write_all(b"EDIT").unwrap();
+                file.set_modified(modified).unwrap();
+                drop(file);
+                assert_eq!(
+                    fs::metadata(&self.stage).unwrap().modified().unwrap(),
+                    modified
+                );
+            }
+            false
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let progress = EditStage {
+        stage: interrupted_copy(&base, &out, true),
+        target: out.join("sce_sys/param.sfo"),
+        edited: false.into(),
+    };
+    let error = resume_export(&base, &out, &progress).unwrap_err();
+    assert!(
+        error.to_string().contains("changed before recovery"),
+        "{error}"
+    );
+    assert!(fs::read(progress.stage).unwrap().starts_with(b"EDIT"));
+    assert!(!progress.target.exists());
+}
+
+#[test]
+fn resume_recovers_owned_fallback_but_preserves_in_place_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let staged = interrupted_copy(&base, &out, true);
+    let path = out.join("sce_sys/param.sfo");
+    let partial = fs::read(&path).unwrap();
+    fs::write(&path, b"USER EDIT").unwrap();
+    let error = resume_export(&base, &out, SilentProgress).unwrap_err();
+    assert!(error.to_string().contains("changed"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), b"USER EDIT");
+    fs::write(&path, &partial).unwrap();
+    let preview = ExportPreview::new(&base, &out, true, SilentProgress).unwrap();
+    assert_eq!(preview.resume_plan().unwrap().remaining_files, 1);
+    assert!(staged.is_file() && path.is_file());
+    preview.export(SilentProgress).unwrap();
+    assert!(!staged.exists());
+    assert_eq!(
+        fs::read(path).unwrap(),
+        fs::read(base.join("sce_sys/param.sfo")).unwrap()
+    );
+}
+
+#[test]
+fn resume_preserves_unrelated_files_even_with_temp_like_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("resumable");
+    resume_export(&base, &out, SilentProgress).unwrap();
+
+    // Mark export incomplete without any resume journal.
+    let manifest_path = out.join(super::super::directory::MANIFEST);
+    let mut manifest: super::super::directory::ExportManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.complete = false;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::remove_file(out.join("sce_sys/param.sfo")).unwrap();
+
+    // Unjournaled files must NEVER be deleted solely because of their filename pattern.
+    for unrelated in [
+        ".orbis-resume-0123456789abcdef0123456789abcdef.tmp",
+        "sce_sys/.orbis-resume-fedcba9876543210fedcba9876543210.tmp",
+        ".write-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp",
+        "unexpected.tmp",
+    ] {
+        let path = out.join(unrelated);
+        fs::write(&path, b"USER DATA").unwrap();
+        let error = resume_export(&base, &out, SilentProgress).unwrap_err();
+        assert!(
+            error.to_string().contains("unexpected"),
+            "{unrelated}: {error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"USER DATA");
+        fs::remove_file(&path).unwrap();
+    }
+
+    resume_export(&base, &out, SilentProgress).unwrap();
+    let path = out.join(".orbis-resume-0123456789abcdef0123456789abcdef.tmp");
+    fs::write(&path, b"UNRELATED").unwrap();
+    assert!(resume_export(&base, &out, SilentProgress).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"UNRELATED");
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_refuses_a_symlink_replacing_an_owned_stage() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let stage = interrupted_copy(&base, &out, false);
+    let outside = temp.path().join("keep.txt");
+    fs::write(&outside, b"KEEP").unwrap();
+    fs::remove_file(&stage).unwrap();
+    symlink(&outside, &stage).unwrap();
+    assert!(resume_export(&base, &out, SilentProgress).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"KEEP");
+    assert!(stage.is_symlink());
+}
+
+#[test]
+fn resume_refuses_to_mark_complete_if_destination_changes_during_copy() {
+    struct TamperDuringResume {
+        file: PathBuf,
+        tampered: AtomicBool,
+    }
+    impl ExtractProgress for TamperDuringResume {
+        fn phase(&self, phase: &str) {
+            if phase == "Resuming merged export" && !self.tampered.swap(true, Ordering::SeqCst) {
+                fs::write(&self.file, b"CORRUPTED").unwrap();
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("resumable");
+    resume_export(&base, &out, SilentProgress).unwrap();
+
+    // Mark incomplete and remove only sce_sys/param.sfo so base.txt is reused.
+    let manifest_path = out.join(super::super::directory::MANIFEST);
+    let mut manifest: super::super::directory::ExportManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.complete = false;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::remove_file(out.join("sce_sys/param.sfo")).unwrap();
+
+    let error = resume_export(
+        &base,
+        &out,
+        TamperDuringResume {
+            file: out.join("base.txt"),
+            tampered: AtomicBool::new(false),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("verification failed before completion")
+            || error
+                .to_string()
+                .contains("failed verification before completion"),
+        "{error}"
+    );
+    let persisted: super::super::directory::ExportManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert!(!persisted.complete);
+}
+
+#[cfg(unix)]
+#[test]
+fn export_succeeds_under_execute_only_ancestor_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let restricted = temp.path().join("search-only");
+    let writable = restricted.join("writable");
+    fs::create_dir_all(&writable).unwrap();
+    let _guard = RestorePermissions(restricted.clone());
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o111)).unwrap();
+
+    let staged = writable.join("staged");
+    let resumed = writable.join("resumed");
+    export_merged(&base, &staged, SilentProgress).unwrap();
+    resume_export(&base, &resumed, SilentProgress).unwrap();
+
+    let verified_staged = install::verify_directory(&staged, SilentProgress).unwrap();
+    assert!(verified_staged.complete && verified_staged.issues.is_empty());
+    let verified_resumed = install::verify_directory(&resumed, SilentProgress).unwrap();
+    assert!(verified_resumed.complete && verified_resumed.issues.is_empty());
 }

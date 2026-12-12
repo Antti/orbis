@@ -1,10 +1,166 @@
 //! Publish staged output without replacing a concurrently created destination.
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::{
+    ffi::{OsStr, OsString},
     io,
-    io::{Read, Write},
-    path::{Path, PathBuf},
+    io::{Read, Seek, Write},
+    path::{Component, Path, PathBuf},
 };
+
+/// Owns an exclusively created temporary file beside its destination inside one
+/// opened directory handle. Cleanup is armed only after `create_new` succeeds,
+/// and drop removes the temporary only when its file identity still matches.
+pub(crate) struct StagedNewFile {
+    parent: Dir,
+    temporary: Option<String>,
+    destination: OsString,
+    file: File,
+}
+
+impl StagedNewFile {
+    pub(crate) fn create(
+        parent: Dir,
+        prefix: &str,
+        destination: &OsStr,
+        options: &OpenOptions,
+    ) -> io::Result<Self> {
+        let destination = require_single_name(Path::new(destination))?.to_owned();
+        let mut open = options.clone();
+        // A fallback copy can read the creation handle even when the file
+        // mode prevents reopening the staging name for reading.
+        open.read(true).write(true).create_new(true);
+        for _ in 0..128 {
+            let temporary = format!("{prefix}{:032x}.tmp", fastrand::u128(..));
+            require_single_name(Path::new(&temporary))?;
+            match parent.open_with(&temporary, &open) {
+                Ok(file) => {
+                    return Ok(Self {
+                        parent,
+                        temporary: Some(temporary),
+                        destination,
+                        file,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other("cannot allocate a temporary output file"))
+    }
+
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    pub(crate) fn temporary(&self) -> &str {
+        self.temporary.as_deref().expect("stage is pending")
+    }
+
+    pub(crate) fn publish(mut self, checkpoint: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        self.publish_with(PublicationOps::SYSTEM, checkpoint, |_| Ok(()))
+            .map_err(PublishFailure::into_io)
+    }
+
+    pub(crate) fn publish_tracking(
+        mut self,
+        ops: PublicationOps,
+        checkpoint: impl FnMut() -> io::Result<()>,
+        fallback: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let result = self.publish_with(ops, checkpoint, fallback);
+        if matches!(result, Err(PublishFailure::Partial { .. })) {
+            // Recovery needs the complete stage as evidence for the partial
+            // destination. Transfer cleanup to the journal instead of Drop.
+            self.temporary.take();
+        }
+        result.map_err(PublishFailure::into_io)
+    }
+
+    fn publish_with(
+        &mut self,
+        ops: PublicationOps,
+        checkpoint: impl FnMut() -> io::Result<()>,
+        fallback: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), PublishFailure> {
+        (ops.sync)(&self.file)?;
+        let temporary = self.temporary();
+        let destination = Path::new(&self.destination);
+        publish_tracked(
+            &self.parent,
+            destination,
+            checkpoint,
+            || {
+                if !self.owns_temporary(temporary)? {
+                    return Err(io::Error::other("staging file replaced before publication"));
+                }
+                (ops.rename)(&self.parent, temporary, destination)
+            },
+            || {
+                let mut source = self.file.try_clone()?;
+                source.rewind()?;
+                Ok(source)
+            },
+            fallback,
+            ops.remove_partial,
+        )?;
+        // Do not advance the checkpoint until the staging name is gone.
+        Ok(self.cleanup()?)
+    }
+
+    fn owns_temporary(&self, temporary: &str) -> io::Result<bool> {
+        // Keep the handle alive through publication and cleanup, even on sync failure.
+        // exFAT can change the synthetic inode at the first allocation.
+        still_owned(
+            &self.parent,
+            Path::new(temporary),
+            file_identity(&self.file)?,
+        )
+    }
+
+    fn cleanup(&mut self) -> io::Result<()> {
+        let Some(temporary) = self.temporary.take() else {
+            return Ok(());
+        };
+        match self.owns_temporary(&temporary) {
+            Ok(true) => self.parent.remove_file(temporary),
+            Ok(false) => Err(io::Error::other("staging file replaced before cleanup")),
+            // Exclusive rename already consumed the staging name.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for StagedNewFile {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+/// Record a new file's identity once its first allocation has happened. An empty
+/// file still gets a checkpoint, on the first (empty) read.
+pub(crate) fn write_chunk(
+    file: &mut File,
+    bytes: &[u8],
+    on_first: &mut Option<impl FnOnce(&File) -> io::Result<()>>,
+) -> io::Result<()> {
+    file.write_all(bytes)?;
+    if let Some(record) = on_first.take() {
+        record(file)?;
+    }
+    Ok(())
+}
+
+fn require_single_name(path: &Path) -> io::Result<&OsStr> {
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) if path.as_os_str() == name => Ok(name),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "publication requires a single filename within the target directory",
+        )),
+    }
+}
 
 /// Write a new JSON report beside its temporary file. Prefer exclusive rename
 /// and fall back to an exclusive copy on filesystems such as macOS exFAT.
@@ -17,24 +173,20 @@ pub fn save_new_json(destination: &Path, report: &impl serde::Serialize) -> io::
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let dir = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
-    let temporary = format!(".orbis-report-{:032x}.tmp", fastrand::u128(..));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    let options = OpenOptions::new();
     #[cfg(unix)]
-    cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = dir.open_with(&temporary, &options)?;
-    let result = (|| {
-        let mut writer = io::BufWriter::new(&mut file);
-        serde_json::to_writer_pretty(&mut writer, report)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        drop(writer);
-        file.sync_all()?;
-        drop(file);
-        publish_new_file(&dir, &temporary, Path::new(name), || Ok(()))
-    })();
-    let _ = dir.remove_file(&temporary);
-    result
+    let options = {
+        let mut private = options;
+        cap_std::fs::OpenOptionsExt::mode(&mut private, 0o600);
+        private
+    };
+    let mut staged = StagedNewFile::create(dir, ".orbis-report-", name, &options)?;
+    let mut writer = io::BufWriter::new(staged.file_mut());
+    serde_json::to_writer_pretty(&mut writer, report)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    drop(writer);
+    staged.publish(|| Ok(()))
 }
 
 /// Prefer atomic publication. Filesystems such as macOS exFAT reject exclusive
@@ -55,21 +207,82 @@ fn publish_file_with(
     parent: &Dir,
     temporary: &str,
     destination: &Path,
-    mut checkpoint: impl FnMut() -> io::Result<()>,
+    checkpoint: impl FnMut() -> io::Result<()>,
     rename: impl FnOnce(&Dir, &str, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    checkpoint()?;
-    match rename(parent, temporary, destination) {
-        Err(error) if unsupported_publication(&error) => {}
-        result => return result,
+    require_single_name(Path::new(temporary))?;
+    let destination = Path::new(require_single_name(destination)?);
+    publish_tracked(
+        parent,
+        destination,
+        checkpoint,
+        || rename(parent, temporary, destination),
+        || parent.open(temporary),
+        |_| Ok(()),
+        PublicationOps::SYSTEM.remove_partial,
+    )
+    .map_err(PublishFailure::into_io)
+}
+
+pub(crate) struct PublicationOps {
+    pub(crate) sync: fn(&File) -> io::Result<()>,
+    pub(crate) rename: fn(&Dir, &str, &Path) -> io::Result<()>,
+    pub(crate) remove_partial: fn(&Dir, &Path) -> io::Result<()>,
+}
+
+impl PublicationOps {
+    pub(crate) const SYSTEM: Self = Self {
+        sync: File::sync_all,
+        rename: publish_new,
+        remove_partial: |dir, path| dir.remove_file(path),
+    };
+}
+
+#[derive(Debug)]
+enum PublishFailure {
+    Io(io::Error),
+    Partial { copy: io::Error, cleanup: io::Error },
+}
+
+impl From<io::Error> for PublishFailure {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
     }
-    let mut source = parent.open(temporary)?;
+}
+
+impl PublishFailure {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Io(error) => error,
+            Self::Partial { copy, cleanup } => io::Error::other(format!(
+                "copy failed ({copy}) and the partial destination could not be removed ({cleanup})"
+            )),
+        }
+    }
+}
+
+fn publish_tracked(
+    parent: &Dir,
+    destination: &Path,
+    mut checkpoint: impl FnMut() -> io::Result<()>,
+    rename: impl FnOnce() -> io::Result<()>,
+    open_source: impl FnOnce() -> io::Result<File>,
+    fallback: impl FnOnce(&File) -> io::Result<()>,
+    remove_partial: fn(&Dir, &Path) -> io::Result<()>,
+) -> Result<(), PublishFailure> {
+    checkpoint()?;
+    match rename() {
+        Err(error) if unsupported_publication(&error) => {}
+        result => return result.map_err(PublishFailure::Io),
+    }
+    let mut source = open_source()?;
     let metadata = source.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "copy publication requires a regular file",
-        ));
+        )
+        .into());
     }
     // O_EXCL/create_new refuses existing files, directories, and symlinks. Never
     // emulate NOREPLACE with an existence check followed by ordinary rename.
@@ -81,18 +294,22 @@ fn publish_file_with(
         &mut options,
         cap_std::fs::PermissionsExt::mode(&metadata.permissions()) & 0o666,
     );
+    // A cancellation before the first write must not strand an empty file
+    // whose identity has never been recorded.
+    checkpoint()?;
     let mut output = parent.open_with(destination, &options)?;
     let result = (|| {
         let mut buffer = vec![0; 1024 * 1024];
         let mut copied = 0;
+        let mut on_first = Some(fallback);
         loop {
-            checkpoint()?;
             let n = source.read(&mut buffer)?;
+            write_chunk(&mut output, &buffer[..n], &mut on_first)?;
             if n == 0 {
                 break;
             }
-            output.write_all(&buffer[..n])?;
             copied += n as u64;
+            checkpoint()?;
         }
         if copied != metadata.len() {
             return Err(io::Error::new(
@@ -102,17 +319,20 @@ fn publish_file_with(
         }
         output.sync_all()
     })();
-    if result.is_err() {
-        // exFAT changes an empty file's synthetic inode when its first cluster
-        // is allocated. Read the identity from the live handle after copying,
-        // rather than saving the empty file's identity before the first write.
-        let identity = file_identity(&output);
-        drop(output);
-        if identity.is_ok_and(|identity| still_owned(parent, destination, identity)) {
-            let _ = parent.remove_file(destination);
+    let Err(copy) = result else { return Ok(()) };
+    // exFAT can change identity on first allocation. Keep the handle
+    // alive through cleanup and check the current identity before unlinking.
+    let cleanup = file_identity(&output).and_then(|id| {
+        if still_owned(parent, destination, id)? {
+            remove_partial(parent, destination)?;
         }
+        Ok(())
+    });
+    match cleanup {
+        Ok(()) => Err(copy.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(copy.into()),
+        Err(cleanup) => Err(PublishFailure::Partial { copy, cleanup }),
     }
-    result
 }
 
 pub(crate) fn unsupported_publication(error: &io::Error) -> bool {
@@ -249,7 +469,7 @@ impl Drop for DirectoryCopy<'_> {
                     // Never recursively remove entries created by someone else.
                     let _ = dir.remove_dir(path);
                 }
-            } else if still_owned(dir, path, *identity) {
+            } else if let Ok(true) = still_owned(dir, path, *identity) {
                 let _ = dir.remove_file(path);
             }
         }
@@ -302,6 +522,36 @@ fn is_linked(file: &File) -> io::Result<bool> {
 
 #[cfg(windows)]
 fn is_linked(file: &File) -> io::Result<bool> {
+    let info = standard_info(file)?;
+    Ok(info.DeletePending == 0 && info.NumberOfLinks != 0)
+}
+
+/// Only the last link can release space. Treat missing allocation or link
+/// information as zero credit until the filesystem can be measured again.
+pub(crate) fn reclaimable_bytes(file: &File) -> u64 {
+    #[cfg(unix)]
+    if let Ok(metadata) = file.metadata() {
+        use cap_std::fs::MetadataExt;
+        if metadata.nlink() == 1 {
+            return metadata.blocks().saturating_mul(512).min(metadata.len());
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(info) = standard_info(file)
+        && info.DeletePending == 0
+        && info.NumberOfLinks == 1
+    {
+        return u64::try_from(info.AllocationSize.min(info.EndOfFile)).unwrap_or_default();
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = file;
+    0
+}
+
+#[cfg(windows)]
+fn standard_info(
+    file: &File,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::FILE_STANDARD_INFO> {
     use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
@@ -318,8 +568,7 @@ fn is_linked(file: &File) -> io::Result<bool> {
         {
             return Err(io::Error::last_os_error());
         }
-        let info = info.assume_init();
-        Ok(info.DeletePending == 0 && info.NumberOfLinks != 0)
+        Ok(info.assume_init())
     }
 }
 
@@ -338,14 +587,26 @@ fn directory_still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> boo
             .is_ok_and(|current| current == identity)
 }
 
-fn still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> bool {
-    parent
-        .symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_file())
-        && parent
-            .open(path)
-            .and_then(|file| file_identity(&file))
-            .is_ok_and(|current| current == identity)
+pub(crate) fn still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> io::Result<bool> {
+    let metadata = parent.symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        // The creator may have write permission only. lstat already has
+        // both identity fields and does not follow a replacement symlink.
+        use cap_std::fs::MetadataExt;
+        Ok((metadata.dev(), metadata.ino()) == identity)
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        let handle = parent.open_with(path, OpenOptions::new().access_mode(0))?;
+        Ok(file_identity(&handle)? == identity)
+    }
+    #[cfg(not(any(unix, windows)))]
+    Ok(file_identity(&parent.open(path)?)? == identity)
 }
 
 #[cfg(unix)]
@@ -381,7 +642,38 @@ pub(crate) fn file_identity(_file: &File) -> io::Result<(u64, u64)> {
     ))
 }
 
+#[cfg(unix)]
+pub(crate) fn path_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+pub(crate) fn path_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = std::fs::File::options()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    file_identity(&File::from_std(file))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn path_identity(_path: &Path) -> io::Result<(u64, u64)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "file identity unavailable",
+    ))
+}
+
 pub(crate) fn publish_new(parent: &Dir, temporary: &str, destination: &Path) -> io::Result<()> {
+    require_single_name(Path::new(temporary))?;
+    let destination = Path::new(require_single_name(destination)?);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         rustix::fs::renameat_with(
@@ -727,6 +1019,9 @@ mod tests {
                 Path::new("final"),
                 || {
                     calls += 1;
+                    if calls == 2 {
+                        assert!(!dir.try_exists("final").unwrap());
+                    }
                     if calls == 3 {
                         assert_eq!(dir.metadata("final").unwrap().len(), 1024 * 1024);
                         Err(kind.into())
@@ -791,5 +1086,239 @@ mod tests {
             .is_err()
         );
         assert!(!dir.try_exists("final").unwrap());
+    }
+
+    #[test]
+    fn publication_rejects_nested_and_special_paths() {
+        let (_temp, dir) = setup();
+        dir.create_dir("sub").unwrap();
+        for bad in ["sub/final", "final/", ".", "..", "", "/final"] {
+            assert_eq!(
+                publish_new(&dir, "staged", Path::new(bad))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "publish_new accepted destination {bad:?}"
+            );
+            assert_eq!(
+                publish_file_with(&dir, "staged", Path::new(bad), || Ok(()), unsupported)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "publish_file_with accepted destination {bad:?}"
+            );
+            assert_eq!(
+                StagedNewFile::create(
+                    dir.try_clone().unwrap(),
+                    ".tmp-",
+                    OsStr::new(bad),
+                    &OpenOptions::new(),
+                )
+                .err()
+                .unwrap()
+                .kind(),
+                io::ErrorKind::InvalidInput,
+                "StagedNewFile accepted destination {bad:?}"
+            );
+        }
+        assert_eq!(
+            publish_new(&dir, "sub/staged", Path::new("final"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            StagedNewFile::create(
+                dir.try_clone().unwrap(),
+                "sub/.tmp-",
+                OsStr::new("final"),
+                &OpenOptions::new(),
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!dir.try_exists("sub/final").unwrap());
+    }
+
+    #[test]
+    fn an_external_hard_link_prevents_reclaiming_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        dir.write("stage", vec![42; 128 * 1024]).unwrap();
+        let stage = dir.open("stage").unwrap();
+        assert!(reclaimable_bytes(&stage) > 0);
+        dir.hard_link("stage", &dir, "retained").unwrap();
+        assert_eq!(reclaimable_bytes(&stage), 0);
+    }
+
+    #[test]
+    fn staged_new_file_publishes_and_cleans_up_temporary_on_drop() {
+        let (_temp, dir) = setup();
+        let mut staged = StagedNewFile::create(
+            dir.try_clone().unwrap(),
+            ".orbis-test-",
+            OsStr::new("abandoned"),
+            &OpenOptions::new(),
+        )
+        .unwrap();
+        let temp_name = staged.temporary().to_owned();
+        staged.file_mut().write_all(b"PARTIAL").unwrap();
+        drop(staged);
+        assert!(!dir.try_exists(&temp_name).unwrap());
+        assert!(!dir.try_exists("abandoned").unwrap());
+
+        let mut staged = StagedNewFile::create(
+            dir.try_clone().unwrap(),
+            ".orbis-test-",
+            OsStr::new("done"),
+            &OpenOptions::new(),
+        )
+        .unwrap();
+        let temp_name = staged.temporary().to_owned();
+        staged.file_mut().write_all(b"COMPLETE").unwrap();
+        staged.publish(|| Ok(())).unwrap();
+        assert!(!dir.try_exists(&temp_name).unwrap());
+        assert_eq!(dir.read("done").unwrap(), b"COMPLETE");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_only_stages_can_be_published_and_discarded() {
+        use cap_std::fs::{OpenOptionsExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let mut options = OpenOptions::new();
+        options.mode(0o200);
+        for destination in ["abandon", "rename", "copy"] {
+            let mut staged = StagedNewFile::create(
+                dir.try_clone().unwrap(),
+                ".test-",
+                OsStr::new(destination),
+                &options,
+            )
+            .unwrap();
+            staged.file_mut().write_all(b"PRIVATE").unwrap();
+            let name = staged.temporary().to_owned();
+            assert_eq!(dir.metadata(&name).unwrap().permissions().mode() & 0o444, 0);
+            match destination {
+                "abandon" => drop(staged),
+                "rename" => staged.publish(|| Ok(())).unwrap(),
+                _ => staged
+                    .publish_tracking(
+                        PublicationOps {
+                            rename: unsupported,
+                            ..PublicationOps::SYSTEM
+                        },
+                        || Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap(),
+            }
+            assert!(!dir.try_exists(&name).unwrap());
+            if destination == "abandon" {
+                assert!(!dir.try_exists(destination).unwrap());
+            } else {
+                let saved = dir.metadata(destination).unwrap();
+                assert_eq!(saved.permissions().mode() & 0o444, 0);
+                assert_eq!(saved.len(), 7);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_reports_stage_cleanup_failure_before_the_next_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let mut staged = StagedNewFile::create(
+            dir.try_clone().unwrap(),
+            ".test-",
+            OsStr::new("final"),
+            &OpenOptions::new(),
+        )
+        .unwrap();
+        staged.file_mut().write_all(b"COMPLETE").unwrap();
+        let name = staged.temporary().to_owned();
+        let original = tmp.path().metadata().unwrap().permissions();
+        let result = staged.publish_tracking(
+            PublicationOps {
+                rename: unsupported,
+                ..PublicationOps::SYSTEM
+            },
+            || Ok(()),
+            |_| std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)),
+        );
+        std::fs::set_permissions(tmp.path(), original).unwrap();
+        assert_eq!(dir.read("final").unwrap(), b"COMPLETE");
+        // A privileged test runner may still unlink in a read-only directory.
+        if dir.try_exists(&name).unwrap() {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(dir.read(name).unwrap(), b"COMPLETE");
+        } else {
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn sync_failure_removes_the_owned_stage_before_publication() {
+        let (_temp, dir) = setup();
+        let mut staged = StagedNewFile::create(
+            dir.try_clone().unwrap(),
+            ".test-",
+            OsStr::new("final"),
+            &OpenOptions::new(),
+        )
+        .unwrap();
+        let name = staged.temporary().to_owned();
+        staged.file_mut().write_all(b"DATA").unwrap();
+        let error = staged
+            .publish_tracking(
+                PublicationOps {
+                    sync: |_| Err(io::ErrorKind::StorageFull.into()),
+                    ..PublicationOps::SYSTEM
+                },
+                || panic!("published after a failed sync"),
+                |_| panic!("fell back after a failed sync"),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(!dir.try_exists(name).unwrap());
+        assert!(!dir.try_exists("final").unwrap());
+    }
+
+    #[test]
+    fn staged_new_file_preserves_existing_and_replaced_files() {
+        let (_temp, dir) = setup();
+        dir.write("existing.tmp", b"KEEP").unwrap();
+        let staged = StagedNewFile::create(
+            dir.try_clone().unwrap(),
+            ".test-",
+            OsStr::new("existing.tmp"),
+            &OpenOptions::new(),
+        )
+        .unwrap();
+        let error = staged.publish(|| Ok(())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(dir.read("existing.tmp").unwrap(), b"KEEP");
+
+        #[cfg(unix)]
+        {
+            let mut staged = StagedNewFile::create(
+                dir.try_clone().unwrap(),
+                ".orbis-test-",
+                OsStr::new("final"),
+                &OpenOptions::new(),
+            )
+            .unwrap();
+            let temp_name = staged.temporary().to_owned();
+            staged.file_mut().write_all(b"OURS").unwrap();
+            dir.remove_file(&temp_name).unwrap();
+            dir.write(&temp_name, b"REPLACEMENT").unwrap();
+            drop(staged);
+            assert_eq!(dir.read(&temp_name).unwrap(), b"REPLACEMENT");
+        }
     }
 }

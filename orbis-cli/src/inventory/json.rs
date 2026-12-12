@@ -1,8 +1,8 @@
 //! Bounded manifest reads and durable replacement through a temporary file.
-use super::{InventoryError, Result, check_cancelled, invalid};
+use super::{FileSnapshot, InventoryError, Result, check_cancelled, invalid};
 use crate::fs_output::file_identity;
 use crate::{ExtractProgress, SilentProgress};
-use cap_std::fs::{Dir, File, Metadata, OpenOptions};
+use cap_std::fs::{Dir, File, OpenOptions};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Seek, Write};
 
@@ -16,10 +16,8 @@ pub(crate) fn read_json<T: DeserializeOwned>(dir: &Dir, name: &str) -> Result<T>
 
 pub(crate) struct JsonFile {
     file: File,
-    metadata: Metadata,
+    snapshot: FileSnapshot,
     contents: JsonContents,
-    #[cfg(windows)]
-    change_time: Option<i64>,
 }
 
 impl JsonFile {
@@ -28,12 +26,9 @@ impl JsonFile {
             return Err(invalid("expected a regular file, not a symlink"));
         }
         let file = dir.open(name)?;
-        let metadata = file.metadata()?;
         Ok(Self {
-            #[cfg(windows)]
-            change_time: change_time(&file),
+            snapshot: FileSnapshot::capture(&file)?,
             file,
-            metadata,
             contents: JsonContents::default(),
         })
     }
@@ -43,40 +38,26 @@ impl JsonFile {
         progress: &impl ExtractProgress,
     ) -> Result<T> {
         self.contents
-            .read(&mut self.file, self.metadata.len(), progress)
+            .read(&mut self.file, self.snapshot.metadata.len(), progress)
     }
 
     // A sync can preserve mtime, and portable filesystems can have coarse or
     // missing change times. Compare the bytes we actually parsed (even on a
     // parse error) using one scratch chunk, without parsing the JSON twice.
     pub(crate) fn contents_match(&mut self, progress: &impl ExtractProgress) -> Result<bool> {
-        if self.metadata.len() > MAX_JSON {
+        if self.snapshot.metadata.len() > MAX_JSON {
             // Rejected on size before reading. still_current checks that size.
             return Ok(true);
         }
         self.file.rewind()?;
         self.contents
-            .matches(&mut self.file, self.metadata.len(), progress)
+            .matches(&mut self.file, self.snapshot.metadata.len(), progress)
     }
 
     pub(crate) fn still_current(&self, dir: &Dir, name: &str) -> Result<bool> {
         let current = Self::open(dir, name)?;
-        #[cfg(unix)]
-        {
-            use cap_std::fs::MetadataExt;
-            if (current.metadata.ctime(), current.metadata.ctime_nsec())
-                != (self.metadata.ctime(), self.metadata.ctime_nsec())
-            {
-                return Ok(false);
-            }
-        }
-        #[cfg(windows)]
-        if current.change_time != self.change_time {
-            return Ok(false);
-        }
         Ok(file_identity(&current.file)? == file_identity(&self.file)?
-            && current.metadata.len() == self.metadata.len()
-            && current.metadata.modified()? == self.metadata.modified()?)
+            && self.snapshot.unchanged(&current.snapshot)?)
     }
 }
 
@@ -162,25 +143,6 @@ fn read_chunks(
         if !accept(&buffer[..count]) {
             return Ok(false);
         }
-    }
-}
-
-#[cfg(windows)]
-fn change_time(file: &File) -> Option<i64> {
-    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
-    };
-    let mut info = MaybeUninit::<FILE_BASIC_INFO>::uninit();
-    // The handle is live, and a successful call initializes the entire buffer.
-    unsafe {
-        let ok = GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileBasicInfo,
-            info.as_mut_ptr().cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        );
-        (ok != 0).then(|| info.assume_init().ChangeTime)
     }
 }
 

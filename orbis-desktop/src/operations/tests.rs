@@ -256,13 +256,17 @@ fn export_preview(base: &Path, output: &Path, resume: bool) -> Box<install::Expo
 }
 
 #[test]
-fn resume_confirmation_hashes_sources_once_under_the_install_lock() {
+fn resume_confirmation_hashes_sources_and_destination_once() {
     struct DuringConfirmation {
         base: PathBuf,
+        scans: std::sync::atomic::AtomicUsize,
         passes: std::sync::atomic::AtomicUsize,
     }
     impl ExtractProgress for DuringConfirmation {
         fn phase(&self, name: &str) {
+            if name == "Verifying exported files" {
+                self.scans.fetch_add(1, Ordering::SeqCst);
+            }
             if name == "Hashing export sources" {
                 self.passes.fetch_add(1, Ordering::SeqCst);
                 let pkg =
@@ -278,6 +282,7 @@ fn resume_confirmation_hashes_sources_once_under_the_install_lock() {
     let preview = export_preview(&base, &output, true);
     let progress = DuringConfirmation {
         base,
+        scans: Default::default(),
         passes: Default::default(),
     };
     let result = run(Operation::Export(preview), &progress).unwrap();
@@ -285,6 +290,7 @@ fn resume_confirmation_hashes_sources_once_under_the_install_lock() {
         result,
         Outcome::ExportVerified { report, .. } if report.complete && report.issues.is_empty()
     ));
+    assert_eq!(progress.scans.load(Ordering::SeqCst), 1);
     assert_eq!(progress.passes.load(Ordering::SeqCst), 1);
     assert_eq!(fs::read(output.join("base.txt")).unwrap(), b"BASE");
 }
@@ -413,9 +419,23 @@ fn automatic_export_verification_reports_corrupt_output_without_changing_sources
         let base = common::base_game(dir.path());
         let output = dir.path().join("merged");
         let preview = export_preview(&base, &output, resume);
-        let Outcome::ExportVerified { report, .. } =
-            run(Operation::Export(preview), &Corrupt(output.clone())).unwrap()
-        else {
+        let result = run(Operation::Export(preview), &Corrupt(output.clone()));
+        if resume {
+            assert!(
+                result
+                    .unwrap_err()
+                    .details
+                    .contains("failed verification before completion")
+            );
+            assert!(
+                !install::verify_directory(&output, SilentProgress)
+                    .unwrap()
+                    .complete
+            );
+            assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"BASE");
+            continue;
+        }
+        let Outcome::ExportVerified { report, .. } = result.unwrap() else {
             panic!()
         };
         assert!(report.complete);
@@ -582,21 +602,24 @@ fn opening_an_export_reads_only_the_manifest_and_verification_detects_its_replac
 #[test]
 fn automatic_export_verification_rejects_a_directory_replaced_while_copying() {
     struct Replace {
+        trigger: &'static str,
         output: PathBuf,
         moved: PathBuf,
         replacement: PathBuf,
     }
     impl ExtractProgress for Replace {
         fn phase(&self, name: &str) {
-            if name == "Resuming merged export" {
+            if name == self.trigger {
                 fs::rename(&self.output, &self.moved).unwrap();
                 fs::rename(&self.replacement, &self.output).unwrap();
             }
         }
     }
+    // Replacing during resume copy stops before marking the moved export complete.
     let dir = tempfile::tempdir().unwrap();
     let base = common::base_game(dir.path());
     let progress = Replace {
+        trigger: "Resuming merged export",
         output: dir.path().join("merged"),
         moved: dir.path().join("moved"),
         replacement: dir.path().join("replacement"),
@@ -606,8 +629,12 @@ fn automatic_export_verification_rejects_a_directory_replaced_while_copying() {
     fs::write(base.join("base.txt"), b"BASE").unwrap();
     let preview = export_preview(&base, &progress.output, true);
     let error = run(Operation::Export(preview), &progress).unwrap_err();
-    assert!(error.details.contains("Export created"));
     assert!(error.details.contains("export destination changed"));
+    assert!(
+        !install::verify_directory(&progress.moved, SilentProgress)
+            .unwrap()
+            .complete
+    );
     assert_eq!(fs::read(progress.moved.join("base.txt")).unwrap(), b"BASE");
     assert_eq!(fs::read(progress.output.join("base.txt")).unwrap(), b"EVIL");
     assert!(
@@ -617,6 +644,29 @@ fn automatic_export_verification_rejects_a_directory_replaced_while_copying() {
             .is_empty()
     );
     assert_eq!(fs::read(base.join("base.txt")).unwrap(), b"BASE");
+
+    // Replacing during the final scan must also leave the moved export incomplete.
+    let dir = tempfile::tempdir().unwrap();
+    let base = common::base_game(dir.path());
+    let progress = Replace {
+        trigger: "Verifying exported files",
+        output: dir.path().join("merged"),
+        moved: dir.path().join("moved"),
+        replacement: dir.path().join("replacement"),
+    };
+    fs::write(base.join("base.txt"), b"EVIL").unwrap();
+    install::export_merged(&base, &progress.replacement, SilentProgress).unwrap();
+    fs::write(base.join("base.txt"), b"BASE").unwrap();
+    let preview = export_preview(&base, &progress.output, true);
+    let error = run(Operation::Export(preview), &progress).unwrap_err();
+    assert!(
+        !install::verify_directory(&progress.moved, SilentProgress)
+            .unwrap()
+            .complete
+    );
+    assert!(error.details.contains("export destination changed"));
+    assert_eq!(fs::read(progress.moved.join("base.txt")).unwrap(), b"BASE");
+    assert_eq!(fs::read(progress.output.join("base.txt")).unwrap(), b"EVIL");
 }
 
 #[test]
