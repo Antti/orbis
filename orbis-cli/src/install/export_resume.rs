@@ -4,9 +4,9 @@ use super::super::{
     FilesystemPlan,
     directory::{self, DirectoryIssueKind, DirectoryReport, VerificationTarget},
 };
-use super::recovery::{self, Checkpoint, Journal, Recovery};
+use super::recovery::{self, Checkpoint, Journal, Recovery, RecoveryGuard};
 use super::*;
-use crate::fs_output::StagedNewFile;
+use crate::fs_output::{PublicationOps, StagedNewFile};
 use std::collections::BTreeSet;
 
 pub(super) fn run(
@@ -19,52 +19,86 @@ pub(super) fn run(
     let remaining = inspect_remaining(prepared, &manifest, destination, Some(manager), progress)?;
     remaining.filesystem.require_space()?;
     let ExportDestination { parent, name, .. } = destination;
-    let dir = match remaining.destination {
-        Destination::Complete(dir, verified) => {
-            manifest.complete = true;
-            return Ok((dir, manifest, verified));
+    let target = VerificationTarget::Resuming { parent, name };
+    let (dir, final_scan) = match remaining.destination {
+        Destination::Verified(dir, report) => {
+            if report.complete {
+                manifest.complete = true;
+                return Ok((dir, manifest, report));
+            }
+            // Only the completion marker is pending. No payload will change
+            // after the scan performed under the installation lock.
+            (dir, Some(report))
         }
-        Destination::Interrupted(dir, recovery) => {
-            recovery.remove(&dir, progress)?;
-            // Quotas, snapshots or extra links can keep deleted blocks allocated.
-            space(&destination.path(), &manifest, &remaining.missing, 0)?.require_space()?;
-            dir
-        }
-        Destination::Existing(dir) => dir,
         Destination::New => {
             parent.create_dir(name)?;
-            storage::open_dir_nofollow(parent, name)?
+            let dir = storage::open_dir_nofollow(parent, name)?;
+            storage::write_json(&dir, directory::MANIFEST, &manifest)?;
+            (dir, None)
+        }
+        Destination::Repair(dir) => {
+            // A formerly complete export is missing files or directories.
+            // Mark it incomplete before exposing any repairs.
+            manifest.complete = true;
+            target.check_destination(&dir, &manifest, progress)?;
+            manifest.complete = false;
+            storage::write_json(&dir, directory::MANIFEST, &manifest)?;
+            (dir, None)
+        }
+        Destination::Incomplete(dir, recovery) => {
+            if let Some(recovery) = recovery {
+                let guard = RecoveryGuard {
+                    target: &target,
+                    dir: &dir,
+                    manifest: &manifest,
+                };
+                recovery.remove(&guard, progress)?;
+                // Quotas, snapshots or extra links can keep deleted blocks allocated.
+                space(&destination.path(), &manifest, &remaining.missing, 0)?.require_space()?;
+            }
+            // Keep the existing intent record intact throughout recovery.
+            target.check_destination(&dir, &manifest, progress)?;
+            (dir, None)
         }
     };
     let journal = Journal::new(manager, &dir)?;
-    // Record intent before exposing game files. An empty directory without
-    // this manifest cannot be adopted by a later resume.
-    storage::write_json(&dir, directory::MANIFEST, &manifest)?;
-    for path in &manifest.directories {
-        dir.create_dir_all(path)?;
-    }
-    progress.phase("Resuming merged export");
-    progress.bytes_total(remaining.work.remaining_bytes);
-    for record in &manifest.files {
-        check_cancelled(progress)?;
-        if remaining.missing.contains(&record.path) {
-            copy_missing(prepared, &dir, record, &journal, progress)?;
+    if final_scan.is_none() {
+        for path in &manifest.directories {
+            dir.create_dir_all(path)?;
+        }
+        progress.phase("Resuming merged export");
+        progress.bytes_total(remaining.work.remaining_bytes);
+        for record in &manifest.files {
+            check_cancelled(progress)?;
+            if remaining.missing.contains(&record.path) {
+                copy_missing(
+                    prepared,
+                    &dir,
+                    record,
+                    &journal,
+                    progress,
+                    PublicationOps::SYSTEM,
+                )?;
+            }
         }
     }
+    // A crash may have preceded the directory flush, even for a clean tree.
     for path in manifest.directories.iter().rev() {
         check_cancelled(progress)?;
         storage::sync_dir(&storage::open_checked_dir(&dir, Path::new(path))?)?;
     }
-    let target = VerificationTarget::Resuming { parent, name };
-    let mut verified = target.verify(&dir, &manifest, progress)?;
+    let mut verified = match final_scan {
+        Some(report) => report,
+        None => target.verify(&dir, &manifest, progress)?,
+    };
     if let Some(issue) = verified.issues.first() {
         return Err(invalid(format!(
             "export destination failed verification before completion: {} {}",
             issue.kind, issue.path
         )));
     }
-    // No staged files remain. A failed cleanup must leave the export retryable.
     journal.clear()?;
+    target.check_destination(&dir, &manifest, progress)?;
     manifest.complete = true;
     storage::write_json(&dir, directory::MANIFEST, &manifest)?;
     storage::sync_dir(parent)?;
@@ -72,12 +106,13 @@ pub(super) fn run(
     Ok((dir, manifest, verified))
 }
 
-fn copy_missing(
+pub(super) fn copy_missing(
     prepared: &PreparedExport,
     root: &Dir,
     record: &FileRecord,
     journal: &Journal<'_>,
     progress: &impl ExtractProgress,
+    ops: PublicationOps,
 ) -> Result<()> {
     let entry = &prepared.entries[&record.path.to_ascii_lowercase()];
     let (source, _) = prepared.source(entry)?;
@@ -100,6 +135,7 @@ fn copy_missing(
     )?;
     stage
         .publish_tracking(
+            ops,
             || {
                 if progress.is_cancelled() {
                     Err(io::ErrorKind::Interrupted.into())
@@ -124,9 +160,9 @@ fn copy_missing(
 
 enum Destination {
     New,
-    Complete(Dir, DirectoryReport),
-    Existing(Dir),
-    Interrupted(Dir, Box<Recovery>),
+    Verified(Dir, DirectoryReport),
+    Repair(Dir),
+    Incomplete(Dir, Option<Box<Recovery>>),
 }
 
 pub(super) struct RemainingExport {
@@ -146,15 +182,17 @@ pub(super) fn inspect_remaining(
     let (existing, missing) =
         inspect_destination(prepared, manifest, destination, manager, progress)?;
     let filesystem = match &existing {
-        Destination::Complete(..) => FilesystemPlan::read_only(&destination.path())?,
+        Destination::Verified(_, report) if report.complete => {
+            FilesystemPlan::read_only(&destination.path())?
+        }
         Destination::New => space(&destination.parent_path, manifest, &missing, 0)?,
-        Destination::Existing(_) => space(&destination.path(), manifest, &missing, 0)?,
-        Destination::Interrupted(_, recovery) => space(
+        Destination::Incomplete(_, Some(recovery)) => space(
             &destination.path(),
             manifest,
             &missing,
             recovery.reclaimable(),
         )?,
+        _ => space(&destination.path(), manifest, &missing, 0)?,
     };
     let mut work = ResumePlan {
         reusable_files: manifest.files.len(),
@@ -198,8 +236,8 @@ fn inspect_destination(
     let verified = VerificationTarget::Resuming { parent, name }
         .verify_read_manifest(&dir, &previous, progress)?;
     let mut missing = BTreeSet::new();
-    if verified.complete && verified.issues.is_empty() {
-        return Ok((Destination::Complete(dir, verified), missing));
+    if verified.issues.is_empty() {
+        return Ok((Destination::Verified(dir, verified), missing));
     }
 
     let mut conflicts = Vec::new();
@@ -210,20 +248,23 @@ fn inspect_destination(
             conflicts.push(issue);
         }
     }
-    let Some(recovery) = Recovery::inspect(
+    let recovery = Recovery::inspect(
         &dir,
         prepared,
         manager.filter(|_| !complete),
         &conflicts,
         progress,
-    )?
-    else {
-        return Ok((Destination::Existing(dir), missing));
-    };
-    if let Some(path) = recovery.target() {
+    )?;
+    if complete {
+        return Ok((Destination::Repair(dir), missing));
+    }
+    if let Some(path) = recovery.as_ref().and_then(Recovery::target) {
         missing.insert(path.to_owned());
     }
-    Ok((Destination::Interrupted(dir, Box::new(recovery)), missing))
+    Ok((
+        Destination::Incomplete(dir, recovery.map(Box::new)),
+        missing,
+    ))
 }
 
 fn space(

@@ -1,9 +1,9 @@
 //! The install lock serializes checkpoint updates. A checkpoint lives beside
 //! the lock, so an interrupted JSON replacement cannot pollute the game tree.
 //! Only a file recorded from its exclusive creation handle can be reclaimed.
-use super::super::directory::{DirectoryIssue, DirectoryIssueKind};
+use super::super::directory::{DirectoryIssue, DirectoryIssueKind, VerificationTarget};
 use super::*;
-use crate::fs_output::{file_identity, still_owned};
+use crate::fs_output::{file_identity, reclaimable_bytes, still_owned};
 use crate::inventory::FileSnapshot;
 use cap_std::fs::File;
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,22 @@ fn conflict(issue: &DirectoryIssue) -> super::super::InstallError {
     ))
 }
 
+/// Recovery must check the live destination after reading a potentially
+/// large file, immediately before unlinking it.
+pub(super) struct RecoveryGuard<'a> {
+    pub(super) target: &'a VerificationTarget<'a>,
+    pub(super) dir: &'a Dir,
+    pub(super) manifest: &'a ExportManifest,
+}
+
+impl RecoveryGuard<'_> {
+    fn checked_dir(&self, progress: &impl ExtractProgress) -> Result<&Dir> {
+        self.target
+            .check_destination(self.dir, self.manifest, progress)?;
+        Ok(self.dir)
+    }
+}
+
 struct OwnedFile {
     path: PathBuf,
     file: File,
@@ -151,27 +167,17 @@ impl OwnedFile {
     }
 
     fn reclaimable(&self) -> u64 {
-        let meta = &self.snapshot.metadata;
-        #[cfg(unix)]
-        {
-            use cap_std::fs::MetadataExt;
-            if meta.nlink() != 1 {
-                return 0;
-            }
-            meta.blocks().saturating_mul(512).min(meta.len())
-        }
-        #[cfg(not(unix))]
-        meta.len()
+        reclaimable_bytes(&self.file)
     }
 
-    fn remove(mut self, root: &Dir, progress: &impl ExtractProgress) -> Result<()> {
+    fn remove(mut self, guard: &RecoveryGuard<'_>, progress: &impl ExtractProgress) -> Result<()> {
         // Another copy may have taken minutes to inspect. A same-size edit
         // can preserve mtime, so check the pinned file's bytes again.
         progress.phase("Rechecking interrupted export file");
         progress.bytes_total(self.snapshot.metadata.len());
         self.file.rewind()?;
         let digest = checked_digest(&mut self.file, None, progress)?;
-        let (parent, name) = open_parent(root, &self.path)?;
+        let (parent, name) = open_parent(guard.checked_dir(progress)?, &self.path)?;
         if digest != Some(self.digest)
             || !self
                 .snapshot
@@ -301,11 +307,11 @@ impl Recovery {
             .saturating_add(self.partial.as_ref().map_or(0, OwnedFile::reclaimable))
     }
 
-    pub fn remove(self, root: &Dir, progress: &impl ExtractProgress) -> Result<()> {
+    pub fn remove(self, guard: &RecoveryGuard<'_>, progress: &impl ExtractProgress) -> Result<()> {
         // Keep both the checkpoint and the staging file until the partial
         // destination is gone. A second interruption can retry either step.
         for file in self.partial.into_iter().chain([self.stage]) {
-            file.remove(root, progress)?;
+            file.remove(guard, progress)?;
         }
         Ok(())
     }
