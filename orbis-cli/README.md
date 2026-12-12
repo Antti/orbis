@@ -524,9 +524,12 @@ conflicting file before retrying; `--resume` does not imply `--force`.
 Resumable export writes directly into its destination, which must not be used
 until success. `verify-dir` reports it as incomplete until the final manifest is
 committed. Ctrl-C retains completed files and removes the current temporary file.
-A forced kill can leave `.orbis-resume-*.tmp` files or a partial publication;
-inspect and remove those reported conflicts before retrying. Source files must
-remain unchanged, and changing the installed update requires a new export.
+After a forced exit, repeat the command with the same base and destination.
+Orbis records the current copy in the base game's installation state. It can
+reclaim an interrupted staging file or partial fallback copy when the recorded
+file identities and contents still match. If the record is missing or a file
+has changed, inspect the reported conflict before retrying. Keep the sources
+unchanged. Installing a different update requires a new export.
 
 Inspect an installation without starting an install or recovery:
 

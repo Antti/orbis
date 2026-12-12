@@ -7,28 +7,47 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-/// Owns an opened destination directory, temporary filename, and final leaf
-/// filename for exclusive file publication, removing the temporary on drop.
+/// Owns an exclusively created temporary file beside its destination inside one
+/// opened directory handle. Cleanup is armed only after `create_new` succeeds,
+/// and drop removes the temporary only when its file identity still matches.
 pub(crate) struct StagedNewFile {
     parent: Dir,
     temporary: String,
     destination: OsString,
+    file: File,
 }
 
 impl StagedNewFile {
-    pub(crate) fn new(parent: Dir, prefix: &str, destination: &OsStr) -> io::Result<Self> {
+    pub(crate) fn create(
+        parent: Dir,
+        prefix: &str,
+        destination: &OsStr,
+        options: &OpenOptions,
+    ) -> io::Result<Self> {
         let destination = require_single_name(Path::new(destination))?.to_owned();
-        let temporary = format!("{prefix}{:032x}.tmp", fastrand::u128(..));
-        require_single_name(Path::new(&temporary))?;
-        Ok(Self {
-            parent,
-            temporary,
-            destination,
-        })
+        let mut open = options.clone();
+        open.write(true).create_new(true);
+        for _ in 0..128 {
+            let temporary = format!("{prefix}{:032x}.tmp", fastrand::u128(..));
+            require_single_name(Path::new(&temporary))?;
+            match parent.open_with(&temporary, &open) {
+                Ok(file) => {
+                    return Ok(Self {
+                        parent,
+                        temporary,
+                        destination,
+                        file,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other("cannot allocate a temporary output file"))
     }
 
-    pub(crate) fn parent(&self) -> &Dir {
-        &self.parent
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self.file
     }
 
     pub(crate) fn temporary(&self) -> &str {
@@ -36,19 +55,67 @@ impl StagedNewFile {
     }
 
     pub(crate) fn publish(self, checkpoint: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-        publish_new_file(
+        self.publish_tracking(checkpoint, |_| Ok(()))
+    }
+
+    pub(crate) fn publish_tracking(
+        self,
+        checkpoint: impl FnMut() -> io::Result<()>,
+        fallback: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.publish_with_sync(File::sync_all, checkpoint, fallback)
+    }
+
+    fn publish_with_sync(
+        self,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+        checkpoint: impl FnMut() -> io::Result<()>,
+        fallback: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        sync(&self.file)?;
+        publish_tracked(
             &self.parent,
             &self.temporary,
             Path::new(&self.destination),
             checkpoint,
+            |parent, temporary, destination| {
+                if !self.owns_temporary() {
+                    return Err(io::Error::other("staging file replaced before publication"));
+                }
+                publish_new(parent, temporary, destination)
+            },
+            fallback,
         )
+    }
+
+    fn owns_temporary(&self) -> bool {
+        // Keep the handle alive through publication and cleanup, even on sync failure.
+        // exFAT can change the synthetic inode at the first allocation.
+        file_identity(&self.file)
+            .is_ok_and(|id| still_owned(&self.parent, Path::new(&self.temporary), id))
     }
 }
 
 impl Drop for StagedNewFile {
     fn drop(&mut self) {
-        let _ = self.parent.remove_file(&self.temporary);
+        if self.owns_temporary() {
+            let _ = self.parent.remove_file(&self.temporary);
+        }
     }
+}
+
+/// Record a new file's identity once its first allocation has happened. An empty
+/// file still gets a checkpoint, on the first (empty) read.
+pub(crate) fn write_chunk(
+    file: &mut File,
+    bytes: &[u8],
+    on_first: &mut Option<impl FnOnce(&File) -> io::Result<()>>,
+) -> io::Result<()> {
+    file.write_all(bytes)?;
+    if let Some(record) = on_first.take() {
+        record(file)?;
+    }
+    Ok(())
 }
 
 fn require_single_name(path: &Path) -> io::Result<&OsStr> {
@@ -73,19 +140,19 @@ pub fn save_new_json(destination: &Path, report: &impl serde::Serialize) -> io::
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let dir = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
-    let staged = StagedNewFile::new(dir, ".orbis-report-", name)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    let options = OpenOptions::new();
     #[cfg(unix)]
-    cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = staged.parent().open_with(staged.temporary(), &options)?;
-    let mut writer = io::BufWriter::new(&mut file);
+    let options = {
+        let mut private = options;
+        cap_std::fs::OpenOptionsExt::mode(&mut private, 0o600);
+        private
+    };
+    let mut staged = StagedNewFile::create(dir, ".orbis-report-", name, &options)?;
+    let mut writer = io::BufWriter::new(staged.file_mut());
     serde_json::to_writer_pretty(&mut writer, report)?;
     writer.write_all(b"\n")?;
     writer.flush()?;
     drop(writer);
-    file.sync_all()?;
-    drop(file);
     staged.publish(|| Ok(()))
 }
 
@@ -107,8 +174,21 @@ fn publish_file_with(
     parent: &Dir,
     temporary: &str,
     destination: &Path,
+    checkpoint: impl FnMut() -> io::Result<()>,
+    rename: impl FnOnce(&Dir, &str, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    publish_tracked(parent, temporary, destination, checkpoint, rename, |_| {
+        Ok(())
+    })
+}
+
+fn publish_tracked(
+    parent: &Dir,
+    temporary: &str,
+    destination: &Path,
     mut checkpoint: impl FnMut() -> io::Result<()>,
     rename: impl FnOnce(&Dir, &str, &Path) -> io::Result<()>,
+    fallback: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
     require_single_name(Path::new(temporary))?;
     let destination = Path::new(require_single_name(destination)?);
@@ -139,13 +219,14 @@ fn publish_file_with(
     let result = (|| {
         let mut buffer = vec![0; 1024 * 1024];
         let mut copied = 0;
+        let mut on_first = Some(fallback);
         loop {
             checkpoint()?;
             let n = source.read(&mut buffer)?;
+            write_chunk(&mut output, &buffer[..n], &mut on_first)?;
             if n == 0 {
                 break;
             }
-            output.write_all(&buffer[..n])?;
             copied += n as u64;
         }
         if copied != metadata.len() {
@@ -392,7 +473,7 @@ fn directory_still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> boo
             .is_ok_and(|current| current == identity)
 }
 
-fn still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> bool {
+pub(crate) fn still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> bool {
     parent
         .symlink_metadata(path)
         .is_ok_and(|metadata| metadata.is_file())
@@ -898,10 +979,15 @@ mod tests {
                 "publish_file_with accepted destination {bad:?}"
             );
             assert_eq!(
-                StagedNewFile::new(dir.try_clone().unwrap(), ".tmp-", OsStr::new(bad))
-                    .err()
-                    .unwrap()
-                    .kind(),
+                StagedNewFile::create(
+                    dir.try_clone().unwrap(),
+                    ".tmp-",
+                    OsStr::new(bad),
+                    &OpenOptions::new(),
+                )
+                .err()
+                .unwrap()
+                .kind(),
                 io::ErrorKind::InvalidInput,
                 "StagedNewFile accepted destination {bad:?}"
             );
@@ -913,10 +999,15 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(
-            StagedNewFile::new(dir.try_clone().unwrap(), "sub/.tmp-", OsStr::new("final"))
-                .err()
-                .unwrap()
-                .kind(),
+            StagedNewFile::create(
+                dir.try_clone().unwrap(),
+                "sub/.tmp-",
+                OsStr::new("final"),
+                &OpenOptions::new(),
+            )
+            .err()
+            .unwrap()
+            .kind(),
             io::ErrorKind::InvalidInput
         );
         assert!(!dir.try_exists("sub/final").unwrap());
@@ -925,25 +1016,87 @@ mod tests {
     #[test]
     fn staged_new_file_publishes_and_cleans_up_temporary_on_drop() {
         let (_temp, dir) = setup();
-        let staged = StagedNewFile::new(
+        let mut staged = StagedNewFile::create(
             dir.try_clone().unwrap(),
             ".orbis-test-",
             OsStr::new("abandoned"),
+            &OpenOptions::new(),
         )
         .unwrap();
         let temp_name = staged.temporary().to_owned();
-        staged.parent().write(&temp_name, b"PARTIAL").unwrap();
+        staged.file_mut().write_all(b"PARTIAL").unwrap();
         drop(staged);
         assert!(!dir.try_exists(&temp_name).unwrap());
         assert!(!dir.try_exists("abandoned").unwrap());
 
-        let staged =
-            StagedNewFile::new(dir.try_clone().unwrap(), ".orbis-test-", OsStr::new("done"))
-                .unwrap();
+        let mut staged = StagedNewFile::create(
+            dir.try_clone().unwrap(),
+            ".orbis-test-",
+            OsStr::new("done"),
+            &OpenOptions::new(),
+        )
+        .unwrap();
         let temp_name = staged.temporary().to_owned();
-        staged.parent().write(&temp_name, b"COMPLETE").unwrap();
+        staged.file_mut().write_all(b"COMPLETE").unwrap();
         staged.publish(|| Ok(())).unwrap();
         assert!(!dir.try_exists(&temp_name).unwrap());
         assert_eq!(dir.read("done").unwrap(), b"COMPLETE");
+    }
+
+    #[test]
+    fn sync_failure_removes_the_owned_stage_before_publication() {
+        let (_temp, dir) = setup();
+        let mut staged = StagedNewFile::create(
+            dir.try_clone().unwrap(),
+            ".test-",
+            OsStr::new("final"),
+            &OpenOptions::new(),
+        )
+        .unwrap();
+        let name = staged.temporary().to_owned();
+        staged.file_mut().write_all(b"DATA").unwrap();
+        let error = staged
+            .publish_with_sync(
+                |_| Err(io::ErrorKind::StorageFull.into()),
+                || panic!("published after a failed sync"),
+                |_| panic!("fell back after a failed sync"),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(!dir.try_exists(name).unwrap());
+        assert!(!dir.try_exists("final").unwrap());
+    }
+
+    #[test]
+    fn staged_new_file_preserves_existing_and_replaced_files() {
+        let (_temp, dir) = setup();
+        dir.write("existing.tmp", b"KEEP").unwrap();
+        let staged = StagedNewFile::create(
+            dir.try_clone().unwrap(),
+            ".test-",
+            OsStr::new("existing.tmp"),
+            &OpenOptions::new(),
+        )
+        .unwrap();
+        let error = staged.publish(|| Ok(())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(dir.read("existing.tmp").unwrap(), b"KEEP");
+
+        #[cfg(unix)]
+        {
+            let mut staged = StagedNewFile::create(
+                dir.try_clone().unwrap(),
+                ".orbis-test-",
+                OsStr::new("final"),
+                &OpenOptions::new(),
+            )
+            .unwrap();
+            let temp_name = staged.temporary().to_owned();
+            staged.file_mut().write_all(b"OURS").unwrap();
+            dir.remove_file(&temp_name).unwrap();
+            dir.write(&temp_name, b"REPLACEMENT").unwrap();
+            drop(staged);
+            assert_eq!(dir.read(&temp_name).unwrap(), b"REPLACEMENT");
+        }
     }
 }

@@ -20,6 +20,15 @@ impl FilesystemPlan {
         sizes: impl Iterator<Item = u64>,
         entries: usize,
     ) -> Result<Self> {
+        Self::inspect_with_reclaimable(parent, sizes, entries, 0)
+    }
+
+    pub(super) fn inspect_with_reclaimable(
+        parent: &Path,
+        sizes: impl Iterator<Item = u64>,
+        entries: usize,
+        reclaimable_bytes: u64,
+    ) -> Result<Self> {
         let filesystem = filesystem_name(parent).unwrap_or_else(|| "unknown".into());
         let stats = fs2::statvfs(parent)?;
         let unit = stats.allocation_granularity().max(4096);
@@ -56,7 +65,9 @@ impl FilesystemPlan {
             .ok_or_else(|| invalid("export size overflows"))?;
         Ok(Self {
             filesystem,
-            available_bytes: stats.available_space(), required_free_bytes, maximum_file_bytes,
+            available_bytes: stats.available_space().saturating_add(reclaimable_bytes),
+            required_free_bytes,
+            maximum_file_bytes,
             warnings: vec!["Space estimate reserves two copies for filesystems without exclusive rename. Actual filesystem quotas, metadata overhead, and concurrent writes can still cause failure.".into(),
                 "Fallback publication is visible while copying; use the output only after export succeeds.".into()],
         })
