@@ -407,6 +407,16 @@ impl VerificationTarget<'_> {
         if !matches!(self, Self::Selected(_)) {
             self.check_destination(dir, manifest, progress)?;
         }
+        self.verify_read_manifest(dir, manifest, progress)
+    }
+
+    /// The caller just read and validated the manifest from this handle.
+    pub(super) fn verify_read_manifest(
+        &self,
+        dir: &Dir,
+        manifest: &ExportManifest,
+        progress: &impl ExtractProgress,
+    ) -> Result<DirectoryReport> {
         let files = verify_files(dir, manifest, progress)?;
         self.check_destination(dir, manifest, progress)?;
         check_cancelled(progress)?;
@@ -467,7 +477,7 @@ impl VerificationTarget<'_> {
     }
 }
 
-pub(super) fn verify_files(
+fn verify_files(
     dir: &Dir,
     manifest: &ExportManifest,
     progress: &impl ExtractProgress,

@@ -4,8 +4,10 @@
 use super::super::directory::{DirectoryIssue, DirectoryIssueKind};
 use super::*;
 use crate::fs_output::{file_identity, still_owned};
+use crate::inventory::FileSnapshot;
 use cap_std::fs::File;
 use serde::{Deserialize, Serialize};
+use std::io::Seek;
 
 pub(super) const PREFIX: &str = ".orbis-resume-";
 
@@ -110,7 +112,8 @@ fn conflict(issue: &DirectoryIssue) -> super::super::InstallError {
 struct OwnedFile {
     path: PathBuf,
     file: File,
-    metadata: cap_std::fs::Metadata,
+    snapshot: FileSnapshot,
+    digest: [u8; 32],
 }
 
 impl OwnedFile {
@@ -127,23 +130,28 @@ impl OwnedFile {
             return Err(conflict(issue));
         }
         let mut file = parent.open(name)?;
-        let metadata = file.metadata()?;
+        let snapshot = FileSnapshot::capture(&file)?;
+        let metadata = &snapshot.metadata;
         if file_identity(&file)? != identity.id
             || metadata.created().ok().map(|t| t.into_std()) != identity.created
             || metadata.len() < identity.first_write
-            || !is_prefix(&mut file, source, progress)?
         {
             return Err(conflict(issue));
         }
+        progress.phase("Checking interrupted export file");
+        progress.bytes_total(metadata.len());
+        let digest =
+            checked_digest(&mut file, Some(source), progress)?.ok_or_else(|| conflict(issue))?;
         Ok(Self {
             path: path.into(),
             file,
-            metadata,
+            snapshot,
+            digest,
         })
     }
 
     fn reclaimable(&self) -> u64 {
-        let meta = &self.metadata;
+        let meta = &self.snapshot.metadata;
         #[cfg(unix)]
         {
             use cap_std::fs::MetadataExt;
@@ -156,12 +164,19 @@ impl OwnedFile {
         meta.len()
     }
 
-    fn remove(self, root: &Dir) -> Result<()> {
+    fn remove(mut self, root: &Dir, progress: &impl ExtractProgress) -> Result<()> {
+        // Another copy may have taken minutes to inspect. A same-size edit
+        // can preserve mtime, so check the pinned file's bytes again.
+        progress.phase("Rechecking interrupted export file");
+        progress.bytes_total(self.snapshot.metadata.len());
+        self.file.rewind()?;
+        let digest = checked_digest(&mut self.file, None, progress)?;
         let (parent, name) = open_parent(root, &self.path)?;
-        let current = self.file.metadata()?;
-        if current.len() != self.metadata.len()
-            || current.modified()? != self.metadata.modified()?
-            || !still_owned(&parent, Path::new(name), file_identity(&self.file)?)
+        if digest != Some(self.digest)
+            || !self
+                .snapshot
+                .unchanged(&FileSnapshot::capture(&self.file)?)?
+            || !still_owned(&parent, Path::new(name), file_identity(&self.file)?)?
         {
             return Err(invalid(format!(
                 "resume file changed before recovery: {}",
@@ -182,20 +197,32 @@ pub(super) fn open_parent<'a>(root: &Dir, path: &'a Path) -> Result<(Dir, &'a st
     Ok((parent, name))
 }
 
-// Identity establishes ownership. Comparing the bytes independently protects
-// in-place edits, including those made to a partially published fallback copy.
-fn is_prefix(file: &mut File, source: &mut File, progress: &impl ExtractProgress) -> Result<bool> {
-    let mut a = vec![0; 64 * 1024];
-    let mut b = vec![0; a.len()];
+/// While inspecting, only fingerprint a matching source prefix. During cleanup
+/// the saved digest is authoritative, even if the source has since changed.
+fn checked_digest(
+    mut file: impl Read,
+    source: Option<&mut dyn Read>,
+    progress: &impl ExtractProgress,
+) -> Result<Option<[u8; 32]>> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut reference = source.map(|reader| (reader, vec![0; buffer.len()]));
     loop {
         check_cancelled(progress)?;
-        let n = file.read(&mut a)?;
+        let n = file.read(&mut buffer)?;
         if n == 0 {
-            return Ok(true);
+            return Ok(Some(hash.finalize().into()));
         }
-        if source.read_exact(&mut b[..n]).is_err() || a[..n] != b[..n] {
-            return Ok(false);
+        if let Some((input, expected)) = &mut reference {
+            match input.read_exact(&mut expected[..n]) {
+                Ok(()) if buffer[..n] == expected[..n] => {}
+                Ok(()) => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
         }
+        hash.update(&buffer[..n]);
+        progress.bytes_processed(n as u64);
     }
 }
 
@@ -258,7 +285,7 @@ impl Recovery {
             }
         }
         let stage = stage.ok_or_else(|| conflict(first))?;
-        if partial.is_some() && stage.metadata.len() != entry.bytes {
+        if partial.is_some() && stage.snapshot.metadata.len() != entry.bytes {
             return Err(conflict(first));
         }
         Ok(Some(Self { stage, partial }))
@@ -278,9 +305,35 @@ impl Recovery {
         // Keep both the checkpoint and the staging file until the partial
         // destination is gone. A second interruption can retry either step.
         for file in self.partial.into_iter().chain([self.stage]) {
-            check_cancelled(progress)?;
-            file.remove(root)?;
+            file.remove(root, progress)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SilentProgress, install::InstallError};
+
+    #[test]
+    fn a_source_read_failure_is_not_a_content_conflict() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        let candidate = &b"DATA"[..];
+        for mut source in [&b"DA"[..], &b"DIFF"[..]] {
+            assert_eq!(
+                checked_digest(candidate, Some(&mut source), &SilentProgress).unwrap(),
+                None
+            );
+        }
+        let error = checked_digest(candidate, Some(&mut Unreadable), &SilentProgress).unwrap_err();
+        assert!(
+            matches!(error, InstallError::Io { source } if source.kind() == io::ErrorKind::PermissionDenied)
+        );
     }
 }

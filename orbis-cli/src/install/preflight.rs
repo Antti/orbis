@@ -15,6 +15,13 @@ pub struct FilesystemPlan {
 }
 
 impl FilesystemPlan {
+    pub(super) fn read_only(path: &Path) -> Result<Self> {
+        let mut plan = Self::inspect(path, std::iter::empty(), 0)?;
+        plan.required_free_bytes = 0;
+        plan.warnings.clear();
+        Ok(plan)
+    }
+
     pub(super) fn inspect(
         parent: &Path,
         sizes: impl Iterator<Item = u64>,

@@ -20,6 +20,10 @@ pub(super) fn run(
     remaining.filesystem.require_space()?;
     let ExportDestination { parent, name, .. } = destination;
     let dir = match remaining.destination {
+        Destination::Complete(dir, verified) => {
+            manifest.complete = true;
+            return Ok((dir, manifest, verified));
+        }
         Destination::Interrupted(dir, recovery) => {
             recovery.remove(&dir, progress)?;
             // Quotas, snapshots or extra links can keep deleted blocks allocated.
@@ -59,10 +63,11 @@ pub(super) fn run(
             issue.kind, issue.path
         )));
     }
+    // No staged files remain. A failed cleanup must leave the export retryable.
+    journal.clear()?;
     manifest.complete = true;
     storage::write_json(&dir, directory::MANIFEST, &manifest)?;
     storage::sync_dir(parent)?;
-    journal.clear()?;
     verified.complete = true;
     Ok((dir, manifest, verified))
 }
@@ -119,6 +124,7 @@ fn copy_missing(
 
 enum Destination {
     New,
+    Complete(Dir, DirectoryReport),
     Existing(Dir),
     Interrupted(Dir, Box<Recovery>),
 }
@@ -137,51 +143,19 @@ pub(super) fn inspect_remaining(
     manager: Option<&Dir>,
     progress: &impl ExtractProgress,
 ) -> Result<RemainingExport> {
-    let ExportDestination { parent, name, .. } = destination;
-    let mut missing = BTreeSet::new();
-    let existing = if storage::exists(parent, name)? {
-        let dir = storage::open_dir_nofollow(parent, name)?;
-        let mut previous = directory::read_manifest(&dir, progress)?;
-        let complete = std::mem::take(&mut previous.complete);
-        if &previous != manifest {
-            return Err(invalid(
-                "resume sources or manifest changed; choose a new output directory",
-            ));
-        }
-        let mut issues = Vec::new();
-        for issue in directory::verify_files(&dir, manifest, progress)?.issues {
-            if issue.kind == DirectoryIssueKind::Missing {
-                missing.insert(issue.path);
-            } else {
-                issues.push(issue);
-            }
-        }
-        let recovery = Recovery::inspect(
-            &dir,
-            prepared,
-            manager.filter(|_| !complete),
-            &issues,
-            progress,
-        )?;
-        match recovery {
-            Some(recovery) => {
-                if let Some(path) = recovery.target() {
-                    missing.insert(path.to_owned());
-                }
-                Destination::Interrupted(dir, Box::new(recovery))
-            }
-            None => Destination::Existing(dir),
-        }
-    } else {
-        missing.extend(manifest.files.iter().map(|f| f.path.clone()));
-        Destination::New
+    let (existing, missing) =
+        inspect_destination(prepared, manifest, destination, manager, progress)?;
+    let filesystem = match &existing {
+        Destination::Complete(..) => FilesystemPlan::read_only(&destination.path())?,
+        Destination::New => space(&destination.parent_path, manifest, &missing, 0)?,
+        Destination::Existing(_) => space(&destination.path(), manifest, &missing, 0)?,
+        Destination::Interrupted(_, recovery) => space(
+            &destination.path(),
+            manifest,
+            &missing,
+            recovery.reclaimable(),
+        )?,
     };
-    let (volume, reclaimable) = match &existing {
-        Destination::New => (destination.parent_path.clone(), 0),
-        Destination::Existing(_) => (destination.path(), 0),
-        Destination::Interrupted(_, recovery) => (destination.path(), recovery.reclaimable()),
-    };
-    let filesystem = space(&volume, manifest, &missing, reclaimable)?;
     let mut work = ResumePlan {
         reusable_files: manifest.files.len(),
         remaining_files: 0,
@@ -198,6 +172,58 @@ pub(super) fn inspect_remaining(
         destination: existing,
         missing,
     })
+}
+
+fn inspect_destination(
+    prepared: &PreparedExport,
+    manifest: &ExportManifest,
+    destination: &ExportDestination,
+    manager: Option<&Dir>,
+    progress: &impl ExtractProgress,
+) -> Result<(Destination, BTreeSet<String>)> {
+    let ExportDestination { parent, name, .. } = destination;
+    if !storage::exists(parent, name)? {
+        let missing = manifest.files.iter().map(|f| f.path.clone()).collect();
+        return Ok((Destination::New, missing));
+    }
+    let dir = storage::open_dir_nofollow(parent, name)?;
+    let mut previous = directory::read_manifest(&dir, progress)?;
+    let complete = std::mem::take(&mut previous.complete);
+    if &previous != manifest {
+        return Err(invalid(
+            "resume sources or manifest changed; choose a new output directory",
+        ));
+    }
+    previous.complete = complete;
+    let verified = VerificationTarget::Resuming { parent, name }
+        .verify_read_manifest(&dir, &previous, progress)?;
+    let mut missing = BTreeSet::new();
+    if verified.complete && verified.issues.is_empty() {
+        return Ok((Destination::Complete(dir, verified), missing));
+    }
+
+    let mut conflicts = Vec::new();
+    for issue in verified.issues {
+        if issue.kind == DirectoryIssueKind::Missing {
+            missing.insert(issue.path);
+        } else {
+            conflicts.push(issue);
+        }
+    }
+    let Some(recovery) = Recovery::inspect(
+        &dir,
+        prepared,
+        manager.filter(|_| !complete),
+        &conflicts,
+        progress,
+    )?
+    else {
+        return Ok((Destination::Existing(dir), missing));
+    };
+    if let Some(path) = recovery.target() {
+        missing.insert(path.to_owned());
+    }
+    Ok((Destination::Interrupted(dir, Box::new(recovery)), missing))
 }
 
 fn space(

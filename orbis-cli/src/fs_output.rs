@@ -3,7 +3,7 @@ use cap_std::fs::{Dir, File, OpenOptions};
 use std::{
     ffi::{OsStr, OsString},
     io,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -12,7 +12,7 @@ use std::{
 /// and drop removes the temporary only when its file identity still matches.
 pub(crate) struct StagedNewFile {
     parent: Dir,
-    temporary: String,
+    temporary: Option<String>,
     destination: OsString,
     file: File,
 }
@@ -26,7 +26,9 @@ impl StagedNewFile {
     ) -> io::Result<Self> {
         let destination = require_single_name(Path::new(destination))?.to_owned();
         let mut open = options.clone();
-        open.write(true).create_new(true);
+        // A fallback copy can read the creation handle even when the file
+        // mode prevents reopening the staging name for reading.
+        open.read(true).write(true).create_new(true);
         for _ in 0..128 {
             let temporary = format!("{prefix}{:032x}.tmp", fastrand::u128(..));
             require_single_name(Path::new(&temporary))?;
@@ -34,7 +36,7 @@ impl StagedNewFile {
                 Ok(file) => {
                     return Ok(Self {
                         parent,
-                        temporary,
+                        temporary: Some(temporary),
                         destination,
                         file,
                     });
@@ -51,7 +53,7 @@ impl StagedNewFile {
     }
 
     pub(crate) fn temporary(&self) -> &str {
-        &self.temporary
+        self.temporary.as_deref().expect("stage is pending")
     }
 
     pub(crate) fn publish(self, checkpoint: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -63,44 +65,68 @@ impl StagedNewFile {
         checkpoint: impl FnMut() -> io::Result<()>,
         fallback: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.publish_with_sync(File::sync_all, checkpoint, fallback)
+        self.publish_with(File::sync_all, publish_new, checkpoint, fallback)
     }
 
-    fn publish_with_sync(
-        self,
+    fn publish_with(
+        mut self,
         sync: impl FnOnce(&File) -> io::Result<()>,
+        rename: impl FnOnce(&Dir, &str, &Path) -> io::Result<()>,
         checkpoint: impl FnMut() -> io::Result<()>,
         fallback: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
         sync(&self.file)?;
+        let temporary = self.temporary();
+        let destination = Path::new(&self.destination);
         publish_tracked(
             &self.parent,
-            &self.temporary,
-            Path::new(&self.destination),
+            destination,
             checkpoint,
-            |parent, temporary, destination| {
-                if !self.owns_temporary() {
+            || {
+                if !self.owns_temporary(temporary)? {
                     return Err(io::Error::other("staging file replaced before publication"));
                 }
-                publish_new(parent, temporary, destination)
+                rename(&self.parent, temporary, destination)
+            },
+            || {
+                let mut source = self.file.try_clone()?;
+                source.rewind()?;
+                Ok(source)
             },
             fallback,
+        )?;
+        // A fallback copy leaves the stage behind. The caller must not
+        // advance its checkpoint until that name is gone.
+        self.cleanup()
+    }
+
+    fn owns_temporary(&self, temporary: &str) -> io::Result<bool> {
+        // Keep the handle alive through publication and cleanup, even on sync failure.
+        // exFAT can change the synthetic inode at the first allocation.
+        still_owned(
+            &self.parent,
+            Path::new(temporary),
+            file_identity(&self.file)?,
         )
     }
 
-    fn owns_temporary(&self) -> bool {
-        // Keep the handle alive through publication and cleanup, even on sync failure.
-        // exFAT can change the synthetic inode at the first allocation.
-        file_identity(&self.file)
-            .is_ok_and(|id| still_owned(&self.parent, Path::new(&self.temporary), id))
+    fn cleanup(&mut self) -> io::Result<()> {
+        let Some(temporary) = self.temporary.take() else {
+            return Ok(());
+        };
+        match self.owns_temporary(&temporary) {
+            Ok(true) => self.parent.remove_file(temporary),
+            Ok(false) => Err(io::Error::other("staging file replaced before cleanup")),
+            // Exclusive rename already consumed the staging name.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
 impl Drop for StagedNewFile {
     fn drop(&mut self) {
-        if self.owns_temporary() {
-            let _ = self.parent.remove_file(&self.temporary);
-        }
+        let _ = self.cleanup();
     }
 }
 
@@ -177,27 +203,32 @@ fn publish_file_with(
     checkpoint: impl FnMut() -> io::Result<()>,
     rename: impl FnOnce(&Dir, &str, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    publish_tracked(parent, temporary, destination, checkpoint, rename, |_| {
-        Ok(())
-    })
+    require_single_name(Path::new(temporary))?;
+    let destination = Path::new(require_single_name(destination)?);
+    publish_tracked(
+        parent,
+        destination,
+        checkpoint,
+        || rename(parent, temporary, destination),
+        || parent.open(temporary),
+        |_| Ok(()),
+    )
 }
 
 fn publish_tracked(
     parent: &Dir,
-    temporary: &str,
     destination: &Path,
     mut checkpoint: impl FnMut() -> io::Result<()>,
-    rename: impl FnOnce(&Dir, &str, &Path) -> io::Result<()>,
+    rename: impl FnOnce() -> io::Result<()>,
+    open_source: impl FnOnce() -> io::Result<File>,
     fallback: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
-    require_single_name(Path::new(temporary))?;
-    let destination = Path::new(require_single_name(destination)?);
     checkpoint()?;
-    match rename(parent, temporary, destination) {
+    match rename() {
         Err(error) if unsupported_publication(&error) => {}
         result => return result,
     }
-    let mut source = parent.open(temporary)?;
+    let mut source = open_source()?;
     let metadata = source.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
@@ -243,7 +274,7 @@ fn publish_tracked(
         // rather than saving the empty file's identity before the first write.
         let identity = file_identity(&output);
         drop(output);
-        if identity.is_ok_and(|identity| still_owned(parent, destination, identity)) {
+        if let Ok(true) = identity.and_then(|id| still_owned(parent, destination, id)) {
             let _ = parent.remove_file(destination);
         }
     }
@@ -384,7 +415,7 @@ impl Drop for DirectoryCopy<'_> {
                     // Never recursively remove entries created by someone else.
                     let _ = dir.remove_dir(path);
                 }
-            } else if still_owned(dir, path, *identity) {
+            } else if let Ok(true) = still_owned(dir, path, *identity) {
                 let _ = dir.remove_file(path);
             }
         }
@@ -473,14 +504,26 @@ fn directory_still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> boo
             .is_ok_and(|current| current == identity)
 }
 
-pub(crate) fn still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> bool {
-    parent
-        .symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_file())
-        && parent
-            .open(path)
-            .and_then(|file| file_identity(&file))
-            .is_ok_and(|current| current == identity)
+pub(crate) fn still_owned(parent: &Dir, path: &Path, identity: (u64, u64)) -> io::Result<bool> {
+    let metadata = parent.symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        // The creator may have write permission only. lstat already has
+        // both identity fields and does not follow a replacement symlink.
+        use cap_std::fs::MetadataExt;
+        Ok((metadata.dev(), metadata.ino()) == identity)
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        let handle = parent.open_with(path, OpenOptions::new().access_mode(0))?;
+        Ok(file_identity(&handle)? == identity)
+    }
+    #[cfg(not(any(unix, windows)))]
+    Ok(file_identity(&parent.open(path)?)? == identity)
 }
 
 #[cfg(unix)]
@@ -1043,6 +1086,76 @@ mod tests {
         assert_eq!(dir.read("done").unwrap(), b"COMPLETE");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_only_stages_can_be_published_and_discarded() {
+        use cap_std::fs::{OpenOptionsExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let mut options = OpenOptions::new();
+        options.mode(0o200);
+        for destination in ["abandon", "rename", "copy"] {
+            let mut staged = StagedNewFile::create(
+                dir.try_clone().unwrap(),
+                ".test-",
+                OsStr::new(destination),
+                &options,
+            )
+            .unwrap();
+            staged.file_mut().write_all(b"PRIVATE").unwrap();
+            let name = staged.temporary().to_owned();
+            assert_eq!(dir.metadata(&name).unwrap().permissions().mode() & 0o444, 0);
+            match destination {
+                "abandon" => drop(staged),
+                "rename" => staged.publish(|| Ok(())).unwrap(),
+                _ => staged
+                    .publish_with(File::sync_all, unsupported, || Ok(()), |_| Ok(()))
+                    .unwrap(),
+            }
+            assert!(!dir.try_exists(&name).unwrap());
+            if destination == "abandon" {
+                assert!(!dir.try_exists(destination).unwrap());
+            } else {
+                let saved = dir.metadata(destination).unwrap();
+                assert_eq!(saved.permissions().mode() & 0o444, 0);
+                assert_eq!(saved.len(), 7);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_reports_stage_cleanup_failure_before_the_next_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let mut staged = StagedNewFile::create(
+            dir.try_clone().unwrap(),
+            ".test-",
+            OsStr::new("final"),
+            &OpenOptions::new(),
+        )
+        .unwrap();
+        staged.file_mut().write_all(b"COMPLETE").unwrap();
+        let name = staged.temporary().to_owned();
+        let original = tmp.path().metadata().unwrap().permissions();
+        let result = staged.publish_with(
+            File::sync_all,
+            unsupported,
+            || Ok(()),
+            |_| std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)),
+        );
+        std::fs::set_permissions(tmp.path(), original).unwrap();
+        assert_eq!(dir.read("final").unwrap(), b"COMPLETE");
+        // A privileged test runner may still unlink in a read-only directory.
+        if dir.try_exists(&name).unwrap() {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(dir.read(name).unwrap(), b"COMPLETE");
+        } else {
+            result.unwrap();
+        }
+    }
+
     #[test]
     fn sync_failure_removes_the_owned_stage_before_publication() {
         let (_temp, dir) = setup();
@@ -1056,8 +1169,9 @@ mod tests {
         let name = staged.temporary().to_owned();
         staged.file_mut().write_all(b"DATA").unwrap();
         let error = staged
-            .publish_with_sync(
+            .publish_with(
                 |_| Err(io::ErrorKind::StorageFull.into()),
+                publish_new,
                 || panic!("published after a failed sync"),
                 |_| panic!("fell back after a failed sync"),
             )
