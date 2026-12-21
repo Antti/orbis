@@ -1,4 +1,36 @@
-use crate::common;
+use super::Item;
+use crate::{
+    common,
+    operations::{self, Operation, Outcome, PackageContents},
+};
+use orbis_cli::{ExtractionScope, SilentProgress};
+use std::{fs, path::Path};
+
+pub(super) fn listing(root: &Path) -> PackageContents {
+    let path = root.join("test.pkg");
+    fs::write(&path, pkg_with_empty_folder()).unwrap();
+    let Outcome::Inspected(info) =
+        operations::run(Operation::OpenPackage(path), &SilentProgress).unwrap()
+    else {
+        panic!("expected package")
+    };
+    let Outcome::Contents(contents) =
+        operations::run(Operation::Browse(info.source(None)), &SilentProgress).unwrap()
+    else {
+        panic!("expected contents")
+    };
+    contents
+}
+
+pub(super) fn select(contents: &PackageContents, path: &str, view: ExtractionScope) -> Item {
+    let index = contents
+        .listing
+        .items
+        .iter()
+        .position(|row| row.path == path && row.visible_in(view))
+        .unwrap();
+    Item::from_row(contents, index, view).unwrap()
+}
 
 // uroot/sce_sys contains a regular file and an explicitly empty directory.
 pub(super) fn pkg_with_empty_folder() -> Vec<u8> {

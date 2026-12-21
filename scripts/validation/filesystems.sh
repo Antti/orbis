@@ -10,18 +10,30 @@ mounted=false
 resume_mount="$work_dir/resume-volume"
 resume_mounted=false
 loop_device=''
+detach_image() {
+  local device delay
+  for delay in 1 2 3 0; do
+    # A busy detach may already have unmounted the volume. Look up the
+    # backing device by image path on each retry, including before forcing.
+    device=$(hdiutil info -plist | python3 -c '
+import os, plistlib, sys
+path = os.path.realpath(sys.argv[1])
+for image in plistlib.loads(sys.stdin.buffer.read())["images"]:
+    if os.path.realpath(image.get("image-path", "")) == path:
+        print(image["system-entities"][0]["dev-entry"])
+        break
+' "$work_dir/volume.dmg") || return 1
+    [[ -n $device ]] || return 0
+    if [[ $delay == 0 ]]; then hdiutil detach -force "$device"; return; fi
+    if hdiutil detach "$device"; then return 0; fi
+    sleep "$delay"
+  done
+}
 cleanup() {
   if [[ $resume_mounted == true ]]; then sudo umount "$resume_mount" || return; fi
   if [[ $mounted == true ]]; then
     if [[ $(uname -s) == Darwin ]]; then
-      # Spotlight/volume services can briefly keep a newly mounted APFS image
-      # busy after the tests exit. Retry, then force only our disposable image.
-      detached=false
-      for attempt in 1 2 3; do
-        if hdiutil detach "$mount_dir"; then detached=true; break; fi
-        sleep "$attempt"
-      done
-      if [[ $detached == false ]]; then hdiutil detach -force "$mount_dir" || return; fi
+      detach_image || return
     else
       sudo umount "$mount_dir" || return
     fi

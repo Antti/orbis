@@ -38,10 +38,11 @@ flagged before extraction. macOS installer `.pkg` files cannot be read by Orbis.
   Switching sources clears the selection. If you replace the PKG, use **Open
   PKG…** to inspect the new file before browsing it.
 
-  On macOS, drag a file or folder by its name into a Finder window. The drop
+  Drag a file or folder by its name into Finder on macOS or File Explorer on Windows. The drop
   creates that item directly in the destination, including its contents if it
   is a folder. Dragging uses one row at a time. Use **Extract selected…** for
-  multiple checked paths or to keep their package-relative paths.
+  multiple checked paths or to keep their package-relative paths. On Windows,
+  Orbis uses temporary space for the dragged item while Explorer copies it.
 
   Use **Close PKG** when you finish with the package. This releases the file
   so you can eject its drive, including while an extracted game folder is open.

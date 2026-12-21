@@ -341,7 +341,7 @@ impl<'a, R: AsRef<[u8]> + Sync, P: ExtractProgress> PkgExtractor<'a, R, P> {
             .chain(filesystem.files.iter().map(|file| &file.output_path))
         {
             check_cancelled(&self.progress)?;
-            if !destinations.insert(portable_path(path).to_lowercase()) {
+            if !destinations.insert(extraction_path_key(&portable_path(path))) {
                 return Err(ExtractError::DuplicatePath {
                     path: portable_path(path),
                 });
@@ -509,6 +509,11 @@ fn complete(report: ExtractionReport) -> Result<(), ExtractError> {
             skipped: report.skipped.len(),
         })
     }
+}
+
+/// The key used to detect duplicate files in slash-separated extraction paths.
+pub fn extraction_path_key(path: &str) -> String {
+    path.to_lowercase()
 }
 
 fn portable_path(path: &Path) -> String {
