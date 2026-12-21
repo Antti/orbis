@@ -54,7 +54,7 @@ pub(super) fn run(
                 };
                 recovery.remove(&guard, progress)?;
                 // Quotas, snapshots or extra links can keep deleted blocks allocated.
-                space(&destination.path(), &manifest, &remaining.missing, 0)?.require_space()?;
+                space(&destination.path(), &manifest, &remaining.missing)?.require_space()?;
             }
             // Keep the existing intent record intact throughout recovery.
             target.check_destination(&dir, &manifest, progress)?;
@@ -185,14 +185,11 @@ pub(super) fn inspect_remaining(
         Destination::Verified(_, report) if report.complete => {
             FilesystemPlan::read_only(&destination.path())?
         }
-        Destination::New => space(&destination.parent_path, manifest, &missing, 0)?,
-        Destination::Incomplete(_, Some(recovery)) => space(
-            &destination.path(),
-            manifest,
-            &missing,
-            recovery.reclaimable(),
-        )?,
-        _ => space(&destination.path(), manifest, &missing, 0)?,
+        Destination::New => space(&destination.parent_path, manifest, &missing)?,
+        Destination::Incomplete(_, Some(recovery)) => {
+            space(&destination.path(), manifest, &missing)?.with_reclaimable(recovery.reclaimable())
+        }
+        _ => space(&destination.path(), manifest, &missing)?,
     };
     let mut work = ResumePlan {
         reusable_files: manifest.files.len(),
@@ -276,9 +273,8 @@ fn space(
     volume: &Path,
     manifest: &ExportManifest,
     missing: &BTreeSet<String>,
-    reclaimable: u64,
 ) -> Result<FilesystemPlan> {
-    FilesystemPlan::inspect_with_reclaimable(
+    FilesystemPlan::inspect(
         volume,
         manifest
             .files
@@ -286,6 +282,5 @@ fn space(
             .filter(|f| missing.contains(&f.path))
             .map(|f| f.bytes),
         manifest.files.len() + manifest.directories.len(),
-        reclaimable,
     )
 }

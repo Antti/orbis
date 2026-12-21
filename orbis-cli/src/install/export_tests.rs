@@ -673,6 +673,25 @@ fn rollback_rechecks_the_selected_inventory_after_hashing_the_update() {
 }
 
 #[test]
+fn recovery_reduces_the_shortfall_without_inflating_free_space() {
+    const GIB: u64 = 1 << 30;
+    let temp = tempfile::tempdir().unwrap();
+    let mut plan = install::FilesystemPlan::inspect(temp.path(), std::iter::empty(), 0).unwrap();
+    plan.available_bytes = GIB;
+    plan.required_free_bytes = 6 * GIB;
+    let plan = plan.with_reclaimable(4 * GIB);
+    assert_eq!(plan.available_bytes, GIB);
+    assert_eq!(plan.reclaimable_bytes, 4 * GIB);
+    assert_eq!(plan.shortfall_bytes(), GIB);
+    assert!(plan.require_space().is_err());
+
+    let plan = plan.with_reclaimable(5 * GIB);
+    assert_eq!(plan.shortfall_bytes(), 0);
+    plan.require_space().unwrap();
+    assert_eq!(plan.with_reclaimable(u64::MAX).shortfall_bytes(), 0);
+}
+
+#[test]
 fn new_destination_shortfall_skips_update_and_source_hashing() {
     struct NoHashing;
     impl ExtractProgress for NoHashing {
@@ -1915,6 +1934,15 @@ fn check_failed_partial_cleanup(
         .path();
     assert_eq!(fs::read(&stage).unwrap(), contents);
     assert_eq!(fs::read(&target).unwrap(), &contents[..partial_len]);
+    let estimate = ExportEstimate::new(&base, &out, true, SilentProgress).unwrap();
+    let reclaimable = |path: &Path| {
+        crate::fs_output::reclaimable_bytes(&root.open(path.file_name().unwrap()).unwrap())
+    };
+    let json = serde_json::to_value(&estimate).unwrap();
+    assert_eq!(
+        json["filesystem"]["reclaimable_bytes"],
+        reclaimable(&stage) + reclaimable(&target)
+    );
     resume_export(&base, &out, SilentProgress).unwrap();
     assert_eq!(fs::read(target).unwrap(), contents);
     assert!(!stage.exists());

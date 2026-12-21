@@ -6,7 +6,10 @@ use std::path::Path;
 #[derive(Debug, Serialize)]
 pub struct FilesystemPlan {
     pub filesystem: String,
+    /// Free space reported by the destination filesystem at inspection time.
     pub available_bytes: u64,
+    /// Estimated space released by removing verified interrupted copies.
+    pub reclaimable_bytes: u64,
     /// Conservative reserve for staging plus a complete fallback copy, rounded
     /// to allocation units, with directory/manifest overhead.
     pub required_free_bytes: u64,
@@ -26,15 +29,6 @@ impl FilesystemPlan {
         parent: &Path,
         sizes: impl Iterator<Item = u64>,
         entries: usize,
-    ) -> Result<Self> {
-        Self::inspect_with_reclaimable(parent, sizes, entries, 0)
-    }
-
-    pub(super) fn inspect_with_reclaimable(
-        parent: &Path,
-        sizes: impl Iterator<Item = u64>,
-        entries: usize,
-        reclaimable_bytes: u64,
     ) -> Result<Self> {
         let filesystem = filesystem_name(parent).unwrap_or_else(|| "unknown".into());
         let stats = fs2::statvfs(parent)?;
@@ -72,23 +66,35 @@ impl FilesystemPlan {
             .ok_or_else(|| invalid("export size overflows"))?;
         Ok(Self {
             filesystem,
-            available_bytes: stats.available_space().saturating_add(reclaimable_bytes),
+            available_bytes: stats.available_space(),
+            reclaimable_bytes: 0,
             required_free_bytes,
             maximum_file_bytes,
             warnings: vec!["Space estimate reserves two copies for filesystems without exclusive rename. Actual filesystem quotas, metadata overhead, and concurrent writes can still cause failure.".into(),
                 "Fallback publication is visible while copying; use the output only after export succeeds.".into()],
         })
     }
+
+    pub(super) fn with_reclaimable(self, reclaimable_bytes: u64) -> Self {
+        Self {
+            reclaimable_bytes,
+            ..self
+        }
+    }
+
+    /// Additional space needed after estimated recovery.
     pub fn shortfall_bytes(&self) -> u64 {
         self.required_free_bytes
             .saturating_sub(self.available_bytes)
+            .saturating_sub(self.reclaimable_bytes)
     }
 
     pub(super) fn require_space(&self) -> Result<()> {
-        if self.shortfall_bytes() > 0 {
+        let shortfall = self.shortfall_bytes();
+        if shortfall > 0 {
             return Err(invalid(format!(
-                "insufficient export space: reserve {} bytes, {} available",
-                self.required_free_bytes, self.available_bytes
+                "insufficient export space: {shortfall} more bytes needed ({} required, {} free now, {} potentially reclaimable)",
+                self.required_free_bytes, self.available_bytes, self.reclaimable_bytes
             )));
         }
         Ok(())

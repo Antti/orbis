@@ -17,6 +17,8 @@ pub(super) fn preview(
         ConsoleProgress::with_options(cli.quiet, cancelled),
     )?;
     let plan = &estimate.plan;
+    let space = &plan.filesystem;
+    let shortfall = space.shortfall_bytes();
     if json {
         write_json(out, &estimate)?;
     } else {
@@ -38,7 +40,7 @@ pub(super) fn preview(
             out,
             "Destination: {} ({})",
             escaped(&plan.destination),
-            plan.filesystem.filesystem
+            space.filesystem
         )?;
         if let Some(work) = &estimate.resume {
             writeln!(
@@ -51,26 +53,29 @@ pub(super) fn preview(
         }
         writeln!(
             out,
-            "Peak space reserve: {} ({} available)",
-            human_size(plan.filesystem.required_free_bytes),
-            human_size(plan.filesystem.available_bytes)
+            "Peak space reserve: {} ({} free now)",
+            human_size(space.required_free_bytes),
+            human_size(space.available_bytes)
         )?;
-        if plan.filesystem.shortfall_bytes() > 0 {
+        if space.reclaimable_bytes > 0 {
+            writeln!(
+                out,
+                "Resuming may free {} from interrupted copies.",
+                human_size(space.reclaimable_bytes)
+            )?;
+        }
+        if shortfall > 0 {
             writeln!(
                 out,
                 "Additional free space needed: {}",
-                human_size(plan.filesystem.shortfall_bytes())
+                human_size(shortfall)
             )?;
         }
-        for warning in &plan.filesystem.warnings {
+        for warning in &space.warnings {
             writeln!(out, "{warning}")?;
         }
     }
-    Ok(if plan.filesystem.shortfall_bytes() == 0 {
-        0
-    } else {
-        3
-    })
+    Ok(if shortfall == 0 { 0 } else { 3 })
 }
 
 pub(super) fn run(
