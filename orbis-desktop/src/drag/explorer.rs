@@ -1,5 +1,5 @@
 //! Explorer requests package contents by index from a virtual-file data object.
-use super::Item;
+use super::{Item, Selection};
 use crate::operations::{Operation, Outcome, Result};
 #[cfg(test)]
 use orbis_cli::ExtractError;
@@ -10,7 +10,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, Mutex, Weak,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     time::Duration,
@@ -40,16 +40,14 @@ mod session;
 mod shell_offer;
 mod sync_progress;
 pub(crate) use selection::ExplorerIndex;
-pub(super) use selection::Selection;
 #[cfg(test)]
 mod tests;
-
-type Request = Sender<bool>;
 
 pub struct Transfer {
     item: Item,
     stage: tempfile::TempDir,
-    requests: Receiver<Request>,
+    requests: Receiver<()>,
+    ready: Sender<()>,
     session: Arc<Session>,
 }
 
@@ -78,13 +76,11 @@ impl Transfer {
                 return Completion::Cancelled;
             }
             match self.requests.recv_timeout(Duration::from_millis(100)) {
-                Ok(reply) => {
+                Ok(()) => {
                     if let Err(error) = self.item.extract(self.stage.path(), progress) {
-                        let end = self.session.finish(Completion::from_error(error.as_ref()));
-                        let _ = reply.send(false);
-                        return end;
+                        return Completion::from_error(error.as_ref());
                     }
-                    let _ = reply.send(true);
+                    let _ = self.ready.send(());
                     progress.phase("Copying to File Explorer");
                 }
                 // Also handles receivers that never negotiate async completion.
@@ -102,9 +98,9 @@ struct Staging {
     directory: PathBuf,
     source: Weak<SelectedPackageFile>,
     session: Weak<Session>,
-    parent: PathBuf,
-    request: Sender<Request>,
-    prepared: OnceLock<bool>,
+    request: Sender<()>,
+    // The first file request waits for extraction. Later streams reuse the stage.
+    pending: Mutex<Option<Receiver<()>>>,
 }
 
 impl Staging {
@@ -118,7 +114,22 @@ impl Staging {
         Ok(())
     }
 
-    fn open(self: &Arc<Self>, name: &str, directory: bool) -> io::Result<SourceReader> {
+    fn prepare(&self, session: &Session) -> io::Result<()> {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(ready) = pending.as_ref() {
+            if session.is_finished() {
+                return Err(session::cancelled());
+            }
+            self.request.send(()).map_err(|_| session::cancelled())?;
+            if !sync_progress::wait_for_stage(ready, session) {
+                return Err(io::Error::other("Could not extract the dragged item"));
+            }
+            *pending = None;
+        }
+        Ok(())
+    }
+
+    fn open(self: &Arc<Self>, path: &str, directory: bool) -> io::Result<SourceReader> {
         let session = self.session.upgrade().ok_or_else(session::cancelled)?;
         if session.is_finished() {
             return Err(session::cancelled());
@@ -127,16 +138,8 @@ impl Staging {
             self.validate_source(&session).map_err(io::Error::other)?;
             return Ok(SourceReader::seekable(io::Cursor::new([])));
         }
-        let prepared = session.ui.while_blocked(|| {
-            self.prepared.get_or_init(|| {
-                let (reply, result) = mpsc::channel();
-                self.request.send(reply).is_ok() && sync_progress::wait_for_stage(&result, &session)
-            })
-        });
-        if !prepared {
-            return Err(io::Error::other("Could not extract the dragged item"));
-        }
-        session.open(&self.directory.join(&self.parent).join(name), self.clone())
+        session.ui.while_blocked(|| self.prepare(&session))?;
+        session.open(&self.directory.join(path), self.clone())
     }
 }
 
@@ -195,16 +198,13 @@ fn prepare_offer(item: Item, ui: sync_progress::SourceUi) -> Result<(IDataObject
     let directory = tempfile::Builder::new().prefix("orbis-drag-").tempdir()?;
     let session = Arc::new(Session::new(item.selection.clone(), ui));
     let (request, requests) = mpsc::channel();
+    let (ready, pending) = mpsc::channel();
     let staging = Arc::new(Staging {
         directory: directory.path().to_owned(),
         source: item.package.file_ref(),
         session: Arc::downgrade(&session),
-        parent: Path::new(&item.path)
-            .parent()
-            .unwrap_or(Path::new(""))
-            .to_owned(),
         request,
-        prepared: OnceLock::new(),
+        pending: Mutex::new(Some(pending)),
     });
     let deferred = data_object::offer(staging)?;
     let offer = shell_offer::offer(deferred, Arc::downgrade(&session))?;
@@ -214,6 +214,7 @@ fn prepare_offer(item: Item, ui: sync_progress::SourceUi) -> Result<(IDataObject
             item,
             stage: directory,
             requests,
+            ready,
             session,
         },
     ))

@@ -15,6 +15,20 @@ pub struct ContentPath {
     pub scope: ExtractionScope,
 }
 
+impl ContentPath {
+    /// Shared folders follow the selected view. Other rows belong to one layer.
+    pub fn scope_in(&self, view: ExtractionScope) -> Option<ExtractionScope> {
+        match (self.scope, view) {
+            (ExtractionScope::All, scope) | (scope, ExtractionScope::All) => Some(scope),
+            (scope, view) => (scope == view).then_some(scope),
+        }
+    }
+
+    pub fn visible_in(&self, view: ExtractionScope) -> bool {
+        self.scope_in(view).is_some()
+    }
+}
+
 #[derive(Debug)]
 pub enum UnavailableLayer {
     Metadata(String),
@@ -166,13 +180,11 @@ impl PackageContents {
             if !self.selectable(view, path) {
                 return None;
             }
+            // In a single-layer view the path already has an unambiguous source.
             let source = if view == ExtractionScope::All {
-                let index = self
-                    .listing
-                    .items
-                    .binary_search_by(|item| item.path.cmp(path))
-                    .ok()?;
-                self.listing.items[index].scope
+                let rows = &self.listing.items;
+                let index = rows.binary_search_by(|row| row.path.cmp(path)).ok()?;
+                rows[index].scope_in(view)?
             } else {
                 view
             };

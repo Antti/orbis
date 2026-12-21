@@ -1,4 +1,5 @@
-use crate::operations::{ContentListing, ContentPath, Result};
+use super::Selection;
+use crate::operations::{ContentPath, Result};
 use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope, extract::extraction_path_key};
 use std::{
     cmp::Ordering,
@@ -86,7 +87,7 @@ impl ExplorerIndex {
             (ExtractionScope::Metadata, &mut self.metadata),
             (ExtractionScope::Filesystem, &mut self.filesystem),
         ] {
-            let mut rows = group.clone().filter(|row| includes(scope, row));
+            let mut rows = group.clone().filter(|row| row.visible_in(scope));
             if let Some(mut first) = rows.next() {
                 for second in rows {
                     mark_collision(errors, first, second);
@@ -102,10 +103,10 @@ impl ExplorerIndex {
         };
         let message: Arc<str> =
             format!("Cannot drag {} to File Explorer: {reason}", row.path).into();
-        if row.scope != ExtractionScope::Filesystem {
+        if row.visible_in(ExtractionScope::Metadata) {
             self.metadata.insert(root, &message);
         }
-        if row.scope != ExtractionScope::Metadata {
+        if row.visible_in(ExtractionScope::Filesystem) {
             self.filesystem.insert(root, &message);
         }
     }
@@ -222,33 +223,22 @@ fn compare_names(left: &[u16], right: &[u16]) -> Ordering {
     }
 }
 
-fn includes(scope: ExtractionScope, row: &ContentPath) -> bool {
-    scope == ExtractionScope::All || row.scope == ExtractionScope::All || row.scope == scope
-}
-
 // VirtualFile validates Windows components and the UTF-16 descriptor limit at construction.
 fn name_error(path: &str) -> Option<virtual_file_transfer::Error> {
     let empty = FactorySource::new(|| Ok(SourceReader::seekable(io::Cursor::new([]))));
     VirtualFile::new(path, Box::new(empty)).err()
 }
 
-#[derive(Clone, Debug)]
-pub(in crate::drag) struct Selection {
-    pub(in crate::drag) listing: Arc<ContentListing>,
-    pub(in crate::drag) index: usize,
-    pub(in crate::drag) scope: ExtractionScope,
-}
-
 impl Selection {
     pub(super) fn validate(&self) -> Result<()> {
         self.listing
             .explorer_index
-            .check(&self.listing.items[self.index].path, self.scope)
+            .check(&self.root().path, self.scope)
     }
 
     fn descendants(&self) -> Range<usize> {
         let rows = &self.listing.items;
-        let row = &rows[self.index];
+        let row = self.root();
         if row.bytes.is_some() {
             return 0..0;
         }
@@ -272,16 +262,18 @@ impl Selection {
         }
     }
 
-    pub(super) fn entries(&self) -> impl Iterator<Item = (&str, Option<u64>)> {
-        let rows = &self.listing.items;
-        let root = &rows[self.index];
-        let start = root.path.rfind('/').map_or(0, |i| i + 1);
-        std::iter::once(root)
-            .chain(
-                rows[self.descendants()]
-                    .iter()
-                    .filter(|r| includes(self.scope, r)),
-            )
+    pub(super) fn entries(&self) -> impl Iterator<Item = &ContentPath> {
+        std::iter::once(self.root()).chain(
+            self.listing.items[self.descendants()]
+                .iter()
+                .filter(|row| row.visible_in(self.scope)),
+        )
+    }
+
+    pub(super) fn descriptors(&self) -> impl Iterator<Item = (&str, Option<u64>)> {
+        // Only the Shell sees paths relative to the dragged item's parent.
+        let start = self.root().path.rfind('/').map_or(0, |i| i + 1);
+        self.entries()
             .map(move |row| (&row.path[start..], row.bytes))
     }
 }

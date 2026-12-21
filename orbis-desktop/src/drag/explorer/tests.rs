@@ -1,5 +1,8 @@
 use super::*;
-use crate::operations::{self, ContentPath, PackageContents};
+use crate::{
+    drag::fixtures::{listing, select},
+    operations::{self, ContentPath},
+};
 use orbis_cli::{ExtractionScope, SilentProgress};
 use std::fs;
 use windows::{
@@ -19,37 +22,6 @@ use windows::{
     },
     core::{AgileReference, HSTRING},
 };
-
-// uroot/sce_sys contains the game file and an explicitly empty directory.
-// Package metadata contributes param.sfo to the same folder in the combined view.
-fn listing(root: &Path) -> PackageContents {
-    let path = root.join("test.pkg");
-    fs::write(&path, crate::drag::fixtures::pkg_with_empty_folder()).unwrap();
-    let Outcome::Inspected(info) =
-        operations::run(Operation::OpenPackage(path), &SilentProgress).unwrap()
-    else {
-        panic!("expected package")
-    };
-    let Outcome::Contents(contents) =
-        operations::run(Operation::Browse(info.source(None)), &SilentProgress).unwrap()
-    else {
-        panic!("expected contents")
-    };
-    contents
-}
-
-fn select(contents: &PackageContents, path: &str, scope: ExtractionScope) -> Item {
-    Item::from_row(
-        contents,
-        contents
-            .listing
-            .items
-            .iter()
-            .position(|e| e.path == path)
-            .unwrap(),
-        scope,
-    )
-}
 
 fn file_contents(index: i32) -> FORMATETC {
     FORMATETC {
@@ -107,16 +79,11 @@ fn advertised_names_match_file_streams_and_the_selected_layer() {
         std::thread::scope(|threads| {
             let object = object;
             let worker = threads.spawn(move || transfer.run(&SilentProgress));
-            let fmt = FORMATETC {
-                cfFormat: unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16,
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: names
-                    .iter()
-                    .position(|entry| entry.0 == r"sce_sys\param.sfo")
-                    .unwrap() as i32,
-                tymed: TYMED_ISTREAM.0 as u32,
-                ..Default::default()
-            };
+            let index = names
+                .iter()
+                .position(|entry| entry.0 == r"sce_sys\param.sfo")
+                .unwrap();
+            let fmt = file_contents(index as i32);
             let contents = directories::Medium(unsafe { object.GetData(&fmt).unwrap() });
             drop(object);
             assert_eq!(stage.join("sce_sys/payload.txt").is_file(), has_game);
@@ -141,6 +108,40 @@ fn advertised_names_match_file_streams_and_the_selected_layer() {
         });
         assert!(!stage.exists());
     }
+}
+
+#[test]
+fn reopening_a_nested_file_stages_it_once_under_its_package_path() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Extractions(AtomicUsize);
+    impl ExtractProgress for Extractions {
+        fn bytes_total(&self, _: u64) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let _ole = OleApartment::enter().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = "sce_sys/payload.txt";
+    let item = select(&listing(temp.path()), path, ExtractionScope::All);
+    let (object, transfer) = prepare_offer(item).unwrap();
+    let stage = transfer.stage.path().to_owned();
+    assert_eq!(descriptors(&object), [("payload.txt".into(), false)]);
+    let extractions = Extractions::default();
+    std::thread::scope(|threads| {
+        let worker = threads.spawn(|| transfer.run(&extractions));
+        for _ in 0..2 {
+            let _stream =
+                directories::Medium(unsafe { object.GetData(&file_contents(0)).unwrap() });
+            assert_eq!(fs::read(stage.join(path)).unwrap(), b"game");
+        }
+        drop(object);
+        worker.join().unwrap().unwrap();
+    });
+    assert_eq!(extractions.0.load(Ordering::Relaxed), 1);
+    assert!(!stage.exists());
 }
 
 // Use the filesystem folder's real Shell drop target, the receiver behind
@@ -611,18 +612,20 @@ fn explorer_abort_stops_extraction_while_the_first_stream_is_pending() {
 }
 
 #[test]
-fn empty_folder_rechecks_the_selected_package_before_returning_data() {
+fn replaced_package_fails_directory_requests_and_file_staging() {
     use windows::Win32::Foundation::E_FAIL;
     let _ole = OleApartment::enter().unwrap();
-    for format in [directories::descriptor_format().unwrap(), file_contents(0)] {
+    for (selected, format) in [
+        ("sce_sys/empty", directories::descriptor_format().unwrap()),
+        ("sce_sys/empty", file_contents(0)),
+        ("sce_sys/payload.txt", file_contents(0)),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let contents = listing(temp.path());
-        let (object, transfer) = prepare_offer(select(
-            &contents,
-            "sce_sys/empty",
-            ExtractionScope::Filesystem,
-        ))
-        .unwrap();
+        let (object, transfer) =
+            prepare_offer(select(&contents, selected, ExtractionScope::Filesystem)).unwrap();
+        let stage = transfer.stage.path().to_owned();
+        assert_eq!(descriptors(&object).len(), 1);
         let path = temp.path().join("test.pkg");
         fs::rename(&path, temp.path().join("original.pkg")).unwrap();
         fs::write(&path, crate::drag::fixtures::pkg_with_empty_folder()).unwrap();
@@ -630,6 +633,7 @@ fn empty_folder_rechecks_the_selected_package_before_returning_data() {
         let error = unsafe { object.GetData(&format) }.err().unwrap();
         assert_eq!(error.code(), E_FAIL);
         let worker_error = worker.join().unwrap().unwrap_err();
+        assert!(!stage.exists());
         assert!(
             worker_error.to_string().contains("selected PKG changed"),
             "{worker_error}"

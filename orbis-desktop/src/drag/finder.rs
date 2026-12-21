@@ -49,7 +49,8 @@ impl Item {
         let stage = StagingDirectory::for_drop_folder(parent)?;
         let root = stage.path()?;
         self.extract(&root, progress)?;
-        let source = NSURL::from_file_path(root.join(&self.path)).ok_or("Invalid staging path")?;
+        let source = NSURL::from_file_path(root.join(&self.selection.root().path))
+            .ok_or("Invalid staging path")?;
         NSFileManager::defaultManager()
             .moveItemAtURL_toURL_error(&source, &target)
             .map_err(|error| error.localizedDescription().to_string())?;
@@ -103,8 +104,9 @@ pub fn begin(
     start: impl FnOnce(Operation) -> Result<()>,
 ) -> Result<()> {
     let (sender, requests) = mpsc::channel();
-    let name = item.path.rsplit('/').next().unwrap_or_default().to_owned();
-    let directory = item.directory;
+    let row = item.selection.root();
+    let name = row.path.rsplit('/').next().unwrap_or_default().to_owned();
+    let directory = row.bytes.is_none();
     start(Operation::DragOut(Transfer { item, requests }))?;
     appkit::begin(frame, &name, directory, sender)
 }
@@ -112,20 +114,9 @@ pub fn begin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operations::{self, PackageSource};
+    use crate::drag::fixtures::{listing, select};
     use orbis_cli::{ExtractionScope, SilentProgress};
     use std::fs;
-
-    fn package(root: &Path) -> PackageSource {
-        let path = root.join("test.pkg");
-        fs::write(&path, crate::drag::fixtures::pkg_with_empty_folder()).unwrap();
-        let Outcome::Inspected(info) =
-            operations::run(Operation::OpenPackage(path), &SilentProgress).unwrap()
-        else {
-            panic!("expected package information");
-        };
-        info.source(None)
-    }
 
     // Drive the registered AppKit method while the normal extraction worker runs.
     fn deliver(
@@ -133,8 +124,9 @@ mod tests {
         destination: &Path,
         progress: &impl ExtractProgress,
     ) -> std::result::Result<(), String> {
-        let name = item.path.rsplit('/').next().unwrap().to_owned();
-        let directory = item.directory;
+        let row = item.selection.root();
+        let name = row.path.rsplit('/').next().unwrap().to_owned();
+        let directory = row.bytes.is_none();
         let (sender, requests) = mpsc::channel();
         std::thread::scope(|threads| {
             let worker = threads.spawn(|| Transfer { item, requests }.run(progress));
@@ -148,7 +140,7 @@ mod tests {
     #[test]
     fn fulfills_file_and_folder_promises_under_the_receivers_name() {
         let temp = tempfile::tempdir().unwrap();
-        let package = package(temp.path());
+        let contents = listing(temp.path());
         for (path, directory, scope, name) in [
             (
                 "sce_sys/param.sfo",
@@ -158,12 +150,7 @@ mod tests {
             ),
             ("sce_sys", true, ExtractionScope::All, "folder 2"),
         ] {
-            let item = Item {
-                path: path.into(),
-                directory,
-                scope,
-                package: package.clone(),
-            };
+            let item = select(&contents, path, scope);
             let target = temp.path().join(name);
             deliver(item, &target, &SilentProgress).unwrap();
             if directory {
@@ -221,15 +208,10 @@ mod tests {
     #[test]
     fn folder_promises_preserve_standalone_and_nested_empty_directories() {
         let root = tempfile::tempdir().unwrap();
-        let package = package(root.path());
+        let contents = listing(root.path());
         for selection in ["sce_sys/empty", "sce_sys"] {
             let destination = root.path().join(selection.rsplit('/').next().unwrap());
-            let item = Item {
-                path: selection.into(),
-                package: package.clone(),
-                directory: true,
-                scope: ExtractionScope::Filesystem,
-            };
+            let item = select(&contents, selection, ExtractionScope::Filesystem);
             deliver(item, &destination, &SilentProgress).unwrap();
             let empty = if selection == "sce_sys" {
                 assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
@@ -245,13 +227,8 @@ mod tests {
     #[test]
     fn failed_or_dismissed_promises_preserve_the_destination() {
         let temp = tempfile::tempdir().unwrap();
-        let package = package(temp.path());
-        let item = || Item {
-            path: "sce_sys".into(),
-            directory: true,
-            scope: ExtractionScope::All,
-            package: package.clone(),
-        };
+        let contents = listing(temp.path());
+        let item = || select(&contents, "sce_sys", ExtractionScope::All);
         let target = temp.path().join("existing");
         fs::create_dir(&target).unwrap();
         assert!(
@@ -261,7 +238,7 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
         // A dismissed drag never opens the selected PKG.
-        fs::remove_file(package.path()).unwrap();
+        fs::remove_file(contents.package.path()).unwrap();
         let (sender, requests) = mpsc::channel();
         sender.send(None).unwrap();
         assert!(matches!(

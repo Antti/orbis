@@ -2,9 +2,11 @@
 #[cfg(test)]
 mod fixtures;
 
-use crate::operations::{self, PackageContents, PackageSource, Result};
+use crate::operations::{
+    self, ContentListing, ContentPath, PackageContents, PackageSource, Result,
+};
 use orbis_cli::{ExtractError, ExtractProgress, ExtractionScope};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 #[cfg(target_os = "macos")]
 mod finder;
@@ -24,36 +26,39 @@ pub const HINT: &str = "Drag to File Explorer to extract";
 
 #[derive(Debug)]
 pub struct Item {
-    pub package: PackageSource,
-    pub path: String,
-    #[cfg(target_os = "macos")]
-    pub directory: bool,
+    package: PackageSource,
+    pub selection: Selection,
+}
+
+/// The same row and resolved layer drive both the native offer and extraction.
+#[derive(Clone, Debug)]
+pub struct Selection {
+    listing: Arc<ContentListing>,
+    index: usize,
     pub scope: ExtractionScope,
-    #[cfg(windows)]
-    selection: explorer::Selection,
+}
+
+impl Selection {
+    pub fn root(&self) -> &ContentPath {
+        &self.listing.items[self.index]
+    }
 }
 
 impl Item {
-    pub fn from_row(contents: &PackageContents, index: usize, view: ExtractionScope) -> Self {
-        let row = &contents.listing.items[index];
-        let scope = if view == ExtractionScope::All {
-            row.scope
-        } else {
-            view
-        };
-        Self {
-            path: row.path.clone(),
-            scope,
+    pub fn from_row(
+        contents: &PackageContents,
+        index: usize,
+        view: ExtractionScope,
+    ) -> Option<Self> {
+        let scope = contents.listing.items.get(index)?.scope_in(view)?;
+        Some(Self {
             package: contents.package.clone(),
-            #[cfg(target_os = "macos")]
-            directory: row.bytes.is_none(),
-            #[cfg(windows)]
-            selection: explorer::Selection {
+            selection: Selection {
                 listing: contents.listing.clone(),
                 index,
                 scope,
             },
-        }
+        })
     }
 
     fn extract(&self, root: &Path, progress: &impl ExtractProgress) -> Result<()> {
@@ -62,8 +67,8 @@ impl Item {
             &mut pkg,
             root,
             false,
-            self.scope,
-            std::slice::from_ref(&self.path),
+            self.selection.scope,
+            std::slice::from_ref(&self.selection.root().path),
             progress,
         )?;
         if !report.skipped.is_empty() {
@@ -76,5 +81,35 @@ impl Item {
             return Err(ExtractError::Cancelled.into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ExtractionScope::{All, Filesystem, Metadata};
+
+    #[test]
+    fn dragging_and_extracting_a_row_use_the_same_layer() {
+        let temp = tempfile::tempdir().unwrap();
+        let contents = fixtures::listing(temp.path());
+        for (path, view, expected) in [
+            ("sce_sys", All, All),
+            ("sce_sys", Metadata, Metadata),
+            ("sce_sys", Filesystem, Filesystem),
+            ("sce_sys/param.sfo", All, Metadata),
+            ("sce_sys/payload.txt", All, Filesystem),
+        ] {
+            let item = fixtures::select(&contents, path, view);
+            let paths = [path.to_owned()].into();
+            let Some(operations::Operation::ExtractSelected { scope, .. }) =
+                contents.extract_selected(view, &paths, temp.path().join("out"))
+            else {
+                panic!("expected an extraction for {path} in {view:?}");
+            };
+            assert_eq!(item.selection.root().path, path);
+            assert_eq!(item.selection.scope, expected);
+            assert_eq!(scope, expected);
+        }
     }
 }

@@ -35,22 +35,14 @@ impl ContentsBrowser {
 
     fn filter(&mut self) {
         let query = self.query.trim().to_lowercase();
+        let rows = &self.contents.listing.items;
         self.matches.clear();
         self.matches
-            .extend(
-                self.contents
-                    .listing
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, item)| {
-                        let visible = self.scope == ExtractionScope::All
-                            || item.scope == ExtractionScope::All
-                            || self.scope == item.scope;
-                        (visible && (query.is_empty() || item.path.to_lowercase().contains(&query)))
-                            .then_some(i)
-                    }),
-            );
+            .extend(rows.iter().enumerate().filter_map(|(i, item)| {
+                (item.visible_in(self.scope)
+                    && (query.is_empty() || item.path.to_lowercase().contains(&query)))
+                .then_some(i)
+            }));
     }
 
     fn set_selected(&mut self, index: usize, checked: bool) {
@@ -222,7 +214,7 @@ impl ContentsBrowser {
                                         let drag = drag.on_hover_text(format!("{}\n{}", item.path, crate::drag::HINT))
                                             .on_hover_cursor(egui::CursorIcon::Grab);
                                         if drag.drag_started_by(egui::PointerButton::Primary) {
-                                            dragged = Some(index);
+                                            dragged = crate::drag::Item::from_row(&self.contents, index, self.scope);
                                         }
                                     }
                                     #[cfg(not(any(target_os = "macos", windows)))]
@@ -248,12 +240,8 @@ impl ContentsBrowser {
             }
         });
         #[cfg(any(target_os = "macos", windows))]
-        if let Some(index) = dragged {
-            return BrowserAction::Drag(crate::drag::Item::from_row(
-                &self.contents,
-                index,
-                self.scope,
-            ));
+        if let Some(item) = dragged {
+            return BrowserAction::Drag(item);
         }
         BrowserAction::Stay
     }
@@ -299,8 +287,8 @@ mod tests {
         let mut app = open_browser(&path);
         let browser = app.contents.as_mut().unwrap();
         let item = drag_row(browser, "hello.txt");
-        assert_eq!(item.path, "hello.txt");
-        assert_eq!(item.scope, ExtractionScope::Filesystem);
+        assert_eq!(item.selection.root().path, "hello.txt");
+        assert_eq!(item.selection.scope, ExtractionScope::Filesystem);
         assert!(browser.selected.is_empty());
     }
 
@@ -314,8 +302,8 @@ mod tests {
         click(&mut app, "sce_sys/");
         let browser = app.contents.as_mut().unwrap();
         let item = drag_row(browser, "sce_sys/param.sfo");
-        assert_eq!(item.path, "sce_sys/param.sfo");
-        assert_eq!(item.scope, ExtractionScope::Metadata);
+        assert_eq!(item.selection.root().path, "sce_sys/param.sfo");
+        assert_eq!(item.selection.scope, ExtractionScope::Metadata);
         assert_eq!(browser.selected, BTreeSet::from(["sce_sys".to_owned()]));
     }
 

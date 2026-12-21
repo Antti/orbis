@@ -18,7 +18,7 @@ use std::{
 mod contents;
 mod passcode;
 mod verification;
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) use contents::{ContentListing, ContentPath};
 pub use contents::{PackageContents, UnavailableLayer};
 pub use passcode::Passcode;

@@ -92,20 +92,20 @@ impl Drop for Dialog {
     }
 }
 
-pub(super) fn wait_for_stage(reply: &Receiver<bool>, session: &Session) -> bool {
+pub(super) fn wait_for_stage(reply: &Receiver<()>, session: &Session) -> bool {
     // Give a quick extraction time to finish before opening a window.
     let mut timeout = Duration::from_millis(400);
     let mut window = None;
     loop {
         let ready = match reply.recv_timeout(timeout) {
-            Ok(ready) => Some(ready),
+            Ok(()) => true,
             Err(RecvTimeoutError::Disconnected) => return false,
-            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Timeout) => false,
         };
         if session.is_finished() {
             return false;
         }
-        if window.is_none() && ready.is_none() && session.ui.blocked.load(Ordering::Acquire) {
+        if window.is_none() && !ready && session.ui.blocked.load(Ordering::Acquire) {
             match (session.ui.open_progress)() {
                 Ok(opened) => window = Some(opened),
                 Err(error) => {
@@ -131,8 +131,8 @@ pub(super) fn wait_for_stage(reply: &Receiver<bool>, session: &Session) -> bool 
                 }
             }
         }
-        if let Some(ready) = ready {
-            return ready;
+        if ready {
+            return true;
         }
         timeout = Duration::from_millis(100);
     }

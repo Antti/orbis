@@ -57,17 +57,18 @@ impl OfferedFiles {
         stage: &Arc<Staging>,
     ) -> crate::operations::Result<AgileReference<IDataObject>> {
         let mut files = Vec::with_capacity(self.count);
-        for (index, (path, size)) in self.selection.entries().enumerate() {
+        for (index, row) in self.selection.entries().enumerate() {
             // Only live Shell offers/readers keep the worker's request channel open.
             let stage = Arc::downgrade(stage);
-            let name = path.to_owned();
+            let path = row.path.clone();
+            let size = row.bytes;
             let file = VirtualFile::new(
                 &index.to_string(),
                 Box::new(FactorySource::new(move || {
                     stage
                         .upgrade()
                         .ok_or_else(super::session::cancelled)?
-                        .open(&name, size.is_none())
+                        .open(&path, size.is_none())
                 })),
             )?;
             files.push(match size {
@@ -150,7 +151,7 @@ impl IDataObject_Impl for DeferredFiles_Impl {
         let (session, files) = self.check(format)?;
         let result = if format.cfFormat == self.descriptors {
             self.stage.validate_source(&session)?;
-            directories::descriptors(files.count, files.selection.entries())
+            directories::descriptors(files.count, files.selection.descriptors())
         } else if format.lindex == -1 {
             return Err(DV_E_LINDEX.into());
         } else {
