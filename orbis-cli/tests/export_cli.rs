@@ -125,6 +125,7 @@ fn dry_run_reports_overlay_and_space_without_creating_state_or_output() {
     assert_eq!(plan["base_version"], "01.00");
     assert!(plan["update_version"].is_null());
     assert!(plan["files"].as_u64().unwrap() >= 2);
+    assert_eq!(plan["filesystem"]["reclaimable_bytes"], 0);
     assert!(
         plan["filesystem"]["required_free_bytes"].as_u64().unwrap()
             >= 2 * plan["bytes"].as_u64().unwrap()
@@ -192,9 +193,10 @@ fn resume_dry_run_counts_verified_files_and_preserves_partial_output() {
     );
     let human = dry_run(false);
     assert!(human.status.success());
-    assert!(
-        String::from_utf8_lossy(&human.stdout).contains("Reusable files: 1. Remaining files: 1")
-    );
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("Reusable files: 1. Remaining files: 1"));
+    assert!(text.contains("free now"));
+    assert!(!text.contains("Resuming may free"));
     assert!(!merged.join("sce_sys").exists());
     fs::write(merged.join("base.txt"), b"EDIT").unwrap();
     assert_eq!(dry_run(true).status.code(), Some(1));

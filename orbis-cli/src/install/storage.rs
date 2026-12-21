@@ -3,7 +3,10 @@ use crate::inventory::{FileRecord, InventoryDiff, compare_records, hash_file};
 use cap_std::{ambient_authority, fs::OpenOptions};
 use fs2::FileExt;
 use serde::de::DeserializeOwned;
-use std::{ffi::OsString, io::Read};
+use std::{
+    ffi::{OsStr, OsString},
+    io::Read,
+};
 
 pub(super) const MANIFEST: &str = ".orbis-install.json";
 
@@ -286,6 +289,63 @@ pub(super) fn require_directory(dir: &Dir, path: impl AsRef<Path>) -> Result<()>
         return Err(invalid("expected a directory, not a symlink or file"));
     }
     Ok(())
+}
+pub(super) fn open_dir_nofollow(parent: &Dir, name: &OsStr) -> Result<Dir> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match openat(parent, name, flags, Mode::empty()) {
+            Ok(fd) => Ok(Dir::from_std_file(std::fs::File::from(fd))),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                Err(invalid("expected a directory, not a symlink or file"))
+            }
+            Err(err) => Err(std::io::Error::from(err).into()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, GetFileInformationByHandle,
+        };
+        let parent_file = parent.try_clone()?.into_std_file();
+        let path = winx::file::get_file_path(&parent_file)?.join(name);
+        let file = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let attrs = unsafe { info.assume_init() }.dwFileAttributes;
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(invalid("expected a directory, not a symlink or file"));
+        }
+        Ok(Dir::from_std_file(file))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        require_directory(parent, name)?;
+        Ok(parent.open_dir(name)?)
+    }
+}
+pub(super) fn open_checked_dir(root: &Dir, path: &Path) -> Result<Dir> {
+    let mut dir = root.try_clone()?;
+    for part in path.components() {
+        if part == std::path::Component::CurDir {
+            continue;
+        }
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return Err(invalid("invalid installation directory path"));
+        }
+        dir = open_dir_nofollow(&dir, part.as_os_str())?;
+    }
+    Ok(dir)
 }
 fn require_file(dir: &Dir, path: impl AsRef<Path>) -> Result<()> {
     if !dir.symlink_metadata(path)?.is_file() {

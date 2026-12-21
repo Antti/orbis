@@ -71,18 +71,7 @@ pub(super) fn insert_name(
 }
 
 pub(super) fn checked_dir(root: &Dir, path: &Path) -> Result<Dir> {
-    let mut dir = root.try_clone()?;
-    for part in path.components() {
-        if part == std::path::Component::CurDir {
-            continue;
-        }
-        if !matches!(part, std::path::Component::Normal(_)) {
-            return Err(invalid("invalid merge directory path"));
-        }
-        storage::require_directory(&dir, part.as_os_str())?;
-        dir = dir.open_dir(part.as_os_str())?;
-    }
-    Ok(dir)
+    storage::open_checked_dir(root, path)
 }
 
 pub(super) fn parents(root: &Dir, path: &str) -> Result<()> {

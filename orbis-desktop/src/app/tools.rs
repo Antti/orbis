@@ -259,10 +259,16 @@ impl OrbisApp {
                 plan.update_files
             ));
             ui.label(format!(
-                "Space reserve: {} · available {}",
+                "Space reserve: {} · {} free now",
                 human_size(plan.filesystem.required_free_bytes),
                 human_size(plan.filesystem.available_bytes)
             ));
+            if plan.filesystem.reclaimable_bytes > 0 {
+                ui.label(format!(
+                    "Resuming may free {} from interrupted copies.",
+                    human_size(plan.filesystem.reclaimable_bytes)
+                ));
+            }
             if let Some(work) = preview.resume_plan() {
                 ui.label(format!(
                     "{} files reusable · {} files to copy ({})",

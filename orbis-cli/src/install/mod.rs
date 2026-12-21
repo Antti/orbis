@@ -76,6 +76,11 @@ pub enum InstallError {
     Metadata { source: orbis_pkg::sfo::SfoError },
     #[snafu(display("update extraction failed"))]
     Extract { source: ExtractError },
+    #[snafu(display("Export created at {}, but verification did not finish. Resume and verify before using it.", output.display()))]
+    ExportVerification {
+        output: PathBuf,
+        source: Box<InstallError>,
+    },
     #[snafu(display("invalid installation state"))]
     State { source: serde_json::Error },
     #[snafu(display(

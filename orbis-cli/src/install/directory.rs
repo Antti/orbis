@@ -390,6 +390,11 @@ pub(super) enum VerificationTarget<'a> {
     Selected(&'a Path),
     /// An export receipt holds the manifest and directory from publication.
     Published(&'a Path),
+    /// The validated parent may itself move. Reopen the leaf without following links.
+    Resuming {
+        parent: &'a Dir,
+        name: &'a std::ffi::OsStr,
+    },
 }
 
 impl VerificationTarget<'_> {
@@ -399,9 +404,19 @@ impl VerificationTarget<'_> {
         manifest: &ExportManifest,
         progress: &impl ExtractProgress,
     ) -> Result<DirectoryReport> {
-        if matches!(self, Self::Published(_)) {
+        if !matches!(self, Self::Selected(_)) {
             self.check_destination(dir, manifest, progress)?;
         }
+        self.verify_read_manifest(dir, manifest, progress)
+    }
+
+    /// The caller just read and validated the manifest from this handle.
+    pub(super) fn verify_read_manifest(
+        &self,
+        dir: &Dir,
+        manifest: &ExportManifest,
+        progress: &impl ExtractProgress,
+    ) -> Result<DirectoryReport> {
         let files = verify_files(dir, manifest, progress)?;
         self.check_destination(dir, manifest, progress)?;
         check_cancelled(progress)?;
@@ -416,7 +431,7 @@ impl VerificationTarget<'_> {
         })
     }
 
-    fn check_destination(
+    pub(super) fn check_destination(
         &self,
         dir: &Dir,
         manifest: &ExportManifest,
@@ -442,15 +457,17 @@ impl VerificationTarget<'_> {
     }
 
     fn current_directory(&self, dir: &Dir) -> Result<Dir> {
-        let path = match self {
+        let current = match self {
             Self::Published(path) if !path.symlink_metadata()?.is_dir() => {
                 return Err(invalid(
                     "export destination changed before verification completed",
                 ));
             }
-            Self::Selected(path) | Self::Published(path) => path,
+            Self::Selected(path) | Self::Published(path) => {
+                Dir::open_ambient_dir(path, ambient_authority())?
+            }
+            Self::Resuming { parent, name } => storage::open_dir_nofollow(parent, name)?,
         };
-        let current = Dir::open_ambient_dir(path, ambient_authority())?;
         if directory_identity(&current)? != directory_identity(dir)? {
             return Err(invalid(
                 "export destination changed before verification completed",
@@ -460,7 +477,7 @@ impl VerificationTarget<'_> {
     }
 }
 
-pub(super) fn verify_files(
+fn verify_files(
     dir: &Dir,
     manifest: &ExportManifest,
     progress: &impl ExtractProgress,
