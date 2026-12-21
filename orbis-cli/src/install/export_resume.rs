@@ -233,8 +233,8 @@ fn inspect_destination(
         ));
     }
     previous.complete = complete;
-    let verified = VerificationTarget::Resuming { parent, name }
-        .verify_read_manifest(&dir, &previous, progress)?;
+    let target = VerificationTarget::Resuming { parent, name };
+    let verified = target.verify_read_manifest(&dir, &previous, progress)?;
     let mut missing = BTreeSet::new();
     if verified.issues.is_empty() {
         return Ok((Destination::Verified(dir, verified), missing));
@@ -248,8 +248,13 @@ fn inspect_destination(
             conflicts.push(issue);
         }
     }
+    let guard = RecoveryGuard {
+        target: &target,
+        dir: &dir,
+        manifest: &previous,
+    };
     let recovery = Recovery::inspect(
-        &dir,
+        &guard,
         prepared,
         manager.filter(|_| !complete),
         &conflicts,

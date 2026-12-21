@@ -1690,21 +1690,92 @@ fn interrupted_copy(base: &Path, out: &Path, fallback: bool) -> PathBuf {
     out.join(path)
 }
 
-#[test]
-fn resume_rechecks_the_manifest_before_each_recovery_removal() {
-    struct EditManifest {
-        path: PathBuf,
+fn on_recovery_phase(
+    phase: &'static str,
+    skip: usize,
+    action: impl Fn() + Send + Sync,
+) -> impl ExtractProgress {
+    struct Hook<F> {
         phase: &'static str,
         skip: usize,
         count: std::sync::atomic::AtomicUsize,
+        action: F,
     }
-    impl ExtractProgress for EditManifest {
+    impl<F: Fn() + Send + Sync> ExtractProgress for Hook<F> {
         fn phase(&self, name: &str) {
             if name == self.phase && self.count.fetch_add(1, Ordering::Relaxed) == self.skip {
-                fs::write(&self.path, b"USER EDIT").unwrap();
+                (self.action)();
             }
         }
     }
+    Hook {
+        phase,
+        skip,
+        count: Default::default(),
+        action,
+    }
+}
+
+#[test]
+fn resume_preview_rejects_a_manifest_edited_during_inspection() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let stage = interrupted_copy(&base, &out, true);
+    let target = out.join("sce_sys/param.sfo");
+    let before = fs::read(&target).unwrap();
+    let manifest = out.join(install::directory::MANIFEST);
+    let edit = on_recovery_phase("Checking interrupted export file", 0, || {
+        fs::write(&manifest, b"USER EDIT").unwrap();
+    });
+    assert!(ExportEstimate::new(&base, &out, true, edit).is_err());
+    assert_eq!(fs::read(manifest).unwrap(), b"USER EDIT");
+    assert!(stage.is_file());
+    assert_eq!(fs::read(target).unwrap(), before);
+}
+
+#[test]
+fn resume_preserves_the_partial_if_the_stage_changes_before_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let stage = interrupted_copy(&base, &out, true);
+    let target = out.join("sce_sys/param.sfo");
+    let before = fs::read(&target).unwrap();
+    let original = fs::read(&stage).unwrap();
+    let edited = vec![0x42; original.len()];
+    let edit = on_recovery_phase("Rechecking interrupted export file", 0, || {
+        fs::write(&stage, &edited).unwrap();
+    });
+    assert!(resume_export(&base, &out, edit).is_err());
+    assert_eq!(fs::read(&stage).unwrap(), edited);
+    assert_eq!(fs::read(&target).unwrap(), before);
+    fs::write(&stage, &original).unwrap();
+    resume_export(&base, &out, SilentProgress).unwrap();
+    assert_eq!(fs::read(target).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_preserves_the_partial_if_the_stage_is_replaced_before_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = base_game(temp.path());
+    let out = temp.path().join("out");
+    let stage = interrupted_copy(&base, &out, true);
+    let target = out.join("sce_sys/param.sfo");
+    let before = fs::read(&target).unwrap();
+    let saved = temp.path().join("saved");
+    let replace = on_recovery_phase("Rechecking interrupted export file", 0, || {
+        fs::rename(&stage, &saved).unwrap();
+        fs::copy(&saved, &stage).unwrap();
+    });
+    assert!(resume_export(&base, &out, replace).is_err());
+    assert_eq!(fs::read(stage).unwrap(), fs::read(saved).unwrap());
+    assert_eq!(fs::read(target).unwrap(), before);
+}
+
+#[test]
+fn resume_rechecks_the_manifest_before_each_recovery_removal() {
     for (phase, skip) in [
         ("Checking interrupted export file", 0),
         ("Rechecking interrupted export file", 0),
@@ -1717,12 +1788,9 @@ fn resume_rechecks_the_manifest_before_each_recovery_removal() {
         let target = out.join("sce_sys/param.sfo");
         let manifest = out.join(install::directory::MANIFEST);
         let original = fs::read(&manifest).unwrap();
-        let edited = EditManifest {
-            path: manifest.clone(),
-            phase,
-            skip,
-            count: Default::default(),
-        };
+        let edited = on_recovery_phase(phase, skip, || {
+            fs::write(&manifest, b"USER EDIT").unwrap();
+        });
         assert!(resume_export(&base, &out, edited).is_err());
         assert_eq!(fs::read(&manifest).unwrap(), b"USER EDIT");
         assert!(stage.is_file());
@@ -1736,33 +1804,56 @@ fn resume_rechecks_the_manifest_before_each_recovery_removal() {
 #[cfg(unix)]
 #[test]
 fn resume_stops_if_the_destination_moves_during_recovery() {
-    struct MoveOutput(PathBuf, PathBuf);
-    impl ExtractProgress for MoveOutput {
-        fn phase(&self, name: &str) {
-            if name == "Rechecking interrupted export file" && !self.1.exists() {
-                fs::rename(&self.0, &self.1).unwrap();
-                fs::create_dir(&self.0).unwrap();
-                fs::write(self.0.join("keep"), b"USER FILE").unwrap();
-            }
-        }
+    for (phase, preview) in [
+        ("Checking interrupted export file", true),
+        ("Rechecking interrupted export file", false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = base_game(temp.path());
+        let out = temp.path().join("out");
+        let moved = temp.path().join("moved");
+        let stage = interrupted_copy(&base, &out, true);
+        let swap = on_recovery_phase(phase, 0, || {
+            fs::rename(&out, &moved).unwrap();
+            fs::create_dir(&out).unwrap();
+            fs::write(out.join("keep"), b"USER FILE").unwrap();
+        });
+        let error = if preview {
+            ExportPreview::new(&base, &out, true, swap).unwrap_err()
+        } else {
+            resume_export(&base, &out, swap).unwrap_err()
+        };
+        assert!(
+            error.to_string().contains("export destination changed"),
+            "{error}"
+        );
+        assert!(moved.join("sce_sys/param.sfo").is_file());
+        assert!(moved.join(stage.strip_prefix(&out).unwrap()).is_file());
+        assert_eq!(fs::read(out.join("keep")).unwrap(), b"USER FILE");
     }
-    let temp = tempfile::tempdir().unwrap();
-    let base = base_game(temp.path());
-    let out = temp.path().join("out");
-    let moved = temp.path().join("moved");
-    let stage = interrupted_copy(&base, &out, true);
-    let error = resume_export(&base, &out, MoveOutput(out.clone(), moved.clone())).unwrap_err();
-    assert!(
-        error.to_string().contains("export destination changed"),
-        "{error}"
-    );
-    assert!(moved.join("sce_sys/param.sfo").is_file());
-    assert!(moved.join(stage.strip_prefix(&out).unwrap()).is_file());
-    assert_eq!(fs::read(out.join("keep")).unwrap(), b"USER FILE");
 }
 
 #[test]
 fn resume_retries_failed_partial_cleanup_on_a_configured_external_filesystem() {
+    check_failed_partial_cleanup(io::Write::write_all, 1024 * 1024);
+}
+
+#[test]
+fn resume_retries_failed_first_write_on_a_configured_external_filesystem() {
+    check_failed_partial_cleanup(|_, _| Err(io::ErrorKind::StorageFull.into()), 0);
+    check_failed_partial_cleanup(
+        |file, bytes| {
+            io::Write::write_all(file, &bytes[..4096])?;
+            Err(io::ErrorKind::StorageFull.into())
+        },
+        4096,
+    );
+}
+
+fn check_failed_partial_cleanup(
+    write_fallback: fn(&mut cap_std::fs::File, &[u8]) -> io::Result<()>,
+    partial_len: usize,
+) {
     use crate::fs_output::PublicationOps;
     struct CancelAfterFirstWrite(PathBuf);
     impl ExtractProgress for CancelAfterFirstWrite {
@@ -1794,6 +1885,7 @@ fn resume_retries_failed_partial_cleanup_on_a_configured_external_filesystem() {
             .unwrap();
         let ops = PublicationOps {
             rename: |_, _, _| Err(io::ErrorKind::Unsupported.into()),
+            write_fallback,
             remove_partial: |_, _| Err(io::ErrorKind::PermissionDenied.into()),
             ..PublicationOps::SYSTEM
         };
@@ -1822,7 +1914,7 @@ fn resume_retries_failed_partial_cleanup_on_a_configured_external_filesystem() {
         .unwrap()
         .path();
     assert_eq!(fs::read(&stage).unwrap(), contents);
-    assert_eq!(fs::read(&target).unwrap(), &contents[..1024 * 1024]);
+    assert_eq!(fs::read(&target).unwrap(), &contents[..partial_len]);
     resume_export(&base, &out, SilentProgress).unwrap();
     assert_eq!(fs::read(target).unwrap(), contents);
     assert!(!stage.exists());

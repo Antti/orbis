@@ -611,7 +611,7 @@ fn copy_into_file(
                 entry.path
             )));
         }
-        crate::fs_output::write_chunk(output, &buffer[..n], &mut on_first)?;
+        crate::fs_output::write_chunk(output, &buffer[..n], &mut on_first, io::Write::write_all)?;
         if n == 0 {
             break;
         }

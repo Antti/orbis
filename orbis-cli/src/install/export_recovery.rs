@@ -170,35 +170,51 @@ impl OwnedFile {
         reclaimable_bytes(&self.file)
     }
 
-    fn remove(mut self, guard: &RecoveryGuard<'_>, progress: &impl ExtractProgress) -> Result<()> {
-        // Another copy may have taken minutes to inspect. A same-size edit
-        // can preserve mtime, so check the pinned file's bytes again.
-        progress.phase("Rechecking interrupted export file");
-        progress.bytes_total(self.snapshot.metadata.len());
+    fn changed(&self) -> super::super::InstallError {
+        invalid(format!(
+            "resume file changed before recovery: {}",
+            self.path.display()
+        ))
+    }
+
+    fn recheck_contents(&mut self, progress: &impl ExtractProgress) -> Result<()> {
+        // A same-size edit can preserve mtime. Hash the pinned handle again.
         self.file.rewind()?;
-        let digest = checked_digest(&mut self.file, None, progress)?;
-        let (parent, name) = open_parent(guard.checked_dir(progress)?, &self.path)?;
-        if digest != Some(self.digest)
-            || !self
-                .snapshot
-                .unchanged(&FileSnapshot::capture(&self.file)?)?
-            || !still_owned(&parent, Path::new(name), file_identity(&self.file)?)?
-        {
-            return Err(invalid(format!(
-                "resume file changed before recovery: {}",
-                self.path.display()
-            )));
+        if checked_digest(&mut self.file, None, progress)? != Some(self.digest) {
+            return Err(self.changed());
         }
-        parent.remove_file(name)?;
+        Ok(())
+    }
+
+    fn check_binding(&self, parent: &Dir) -> Result<()> {
+        if !self
+            .snapshot
+            .unchanged(&FileSnapshot::capture(&self.file)?)?
+            || !still_owned(
+                parent,
+                Path::new(leaf_name(&self.path)?),
+                file_identity(&self.file)?,
+            )?
+        {
+            return Err(self.changed());
+        }
+        Ok(())
+    }
+
+    fn unlink(self, parent: &Dir) -> Result<()> {
+        parent.remove_file(leaf_name(&self.path)?)?;
         drop(self.file);
-        storage::sync_dir(&parent)
+        storage::sync_dir(parent)
     }
 }
 
+fn leaf_name(path: &Path) -> Result<&std::ffi::OsStr> {
+    path.file_name()
+        .ok_or_else(|| invalid("invalid resume path"))
+}
+
 pub(super) fn open_parent<'a>(root: &Dir, path: &'a Path) -> Result<(Dir, &'a std::ffi::OsStr)> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| invalid("invalid resume path"))?;
+    let name = leaf_name(path)?;
     let parent = storage::open_checked_dir(root, path.parent().unwrap_or(Path::new("")))?;
     Ok((parent, name))
 }
@@ -241,7 +257,7 @@ pub(super) struct Recovery {
 
 impl Recovery {
     pub fn inspect(
-        root: &Dir,
+        guard: &RecoveryGuard<'_>,
         prepared: &PreparedExport,
         manager: Option<&Dir>,
         conflicts: &[DirectoryIssue],
@@ -250,6 +266,7 @@ impl Recovery {
         let Some(first) = conflicts.first() else {
             return Ok(None);
         };
+        let root = guard.dir;
         let manager = manager.ok_or_else(|| conflict(first))?;
         let checkpoint = Journal::new(manager, root)?
             .read()?
@@ -294,7 +311,11 @@ impl Recovery {
         if partial.is_some() && stage.snapshot.metadata.len() != entry.bytes {
             return Err(conflict(first));
         }
-        Ok(Some(Self { stage, partial }))
+        let recovery = Self { stage, partial };
+        // Inspection can take minutes. Preview and execution must both reject
+        // a stale destination or a replaced file before counting its space.
+        recovery.checked_parent(guard, progress)?;
+        Ok(Some(recovery))
     }
 
     pub fn target(&self) -> Option<&str> {
@@ -307,13 +328,53 @@ impl Recovery {
             .saturating_add(self.partial.as_ref().map_or(0, OwnedFile::reclaimable))
     }
 
-    pub fn remove(self, guard: &RecoveryGuard<'_>, progress: &impl ExtractProgress) -> Result<()> {
-        // Keep both the checkpoint and the staging file until the partial
-        // destination is gone. A second interruption can retry either step.
-        for file in self.partial.into_iter().chain([self.stage]) {
-            file.remove(guard, progress)?;
+    // matches_stage requires the stage and fallback to share a parent.
+    // Reopen it once after all long reads and validate both names together.
+    fn checked_parent(
+        &self,
+        guard: &RecoveryGuard<'_>,
+        progress: &impl ExtractProgress,
+    ) -> Result<Dir> {
+        let (parent, _) = open_parent(guard.checked_dir(progress)?, &self.stage.path)?;
+        self.stage.check_binding(&parent)?;
+        if let Some(partial) = &self.partial {
+            partial.check_binding(&parent)?;
         }
-        Ok(())
+        Ok(parent)
+    }
+
+    fn recheck(
+        &mut self,
+        guard: &RecoveryGuard<'_>,
+        progress: &impl ExtractProgress,
+    ) -> Result<Dir> {
+        progress.phase("Rechecking interrupted export file");
+        let stage_bytes = self.stage.snapshot.metadata.len();
+        let partial_bytes = self
+            .partial
+            .as_ref()
+            .map_or(0, |p| p.snapshot.metadata.len());
+        progress.bytes_total(stage_bytes.saturating_add(partial_bytes));
+        self.stage.recheck_contents(progress)?;
+        if let Some(partial) = &mut self.partial {
+            partial.recheck_contents(progress)?;
+        }
+        self.checked_parent(guard, progress)
+    }
+
+    pub fn remove(
+        mut self,
+        guard: &RecoveryGuard<'_>,
+        progress: &impl ExtractProgress,
+    ) -> Result<()> {
+        let mut parent = self.recheck(guard, progress)?;
+        if let Some(partial) = self.partial.take() {
+            partial.unlink(&parent)?;
+            // Only the stage remains. Verify it again after the partial's
+            // directory sync, which can itself be interrupted.
+            parent = self.recheck(guard, progress)?;
+        }
+        self.stage.unlink(&parent)
     }
 }
 

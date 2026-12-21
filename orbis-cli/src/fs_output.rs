@@ -101,7 +101,7 @@ impl StagedNewFile {
                 Ok(source)
             },
             fallback,
-            ops.remove_partial,
+            &ops,
         )?;
         // Do not advance the checkpoint until the staging name is gone.
         Ok(self.cleanup()?)
@@ -143,12 +143,13 @@ pub(crate) fn write_chunk(
     file: &mut File,
     bytes: &[u8],
     on_first: &mut Option<impl FnOnce(&File) -> io::Result<()>>,
+    write_all: fn(&mut File, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    file.write_all(bytes)?;
-    if let Some(record) = on_first.take() {
-        record(file)?;
-    }
-    Ok(())
+    // write_all can fail after allocating and writing a prefix. Capture the
+    // identity from the live handle even then, before cleanup is attempted.
+    let written = write_all(file, bytes);
+    let recorded = on_first.take().map_or(Ok(()), |record| record(file));
+    written.and(recorded)
 }
 
 fn require_single_name(path: &Path) -> io::Result<&OsStr> {
@@ -219,7 +220,7 @@ fn publish_file_with(
         || rename(parent, temporary, destination),
         || parent.open(temporary),
         |_| Ok(()),
-        PublicationOps::SYSTEM.remove_partial,
+        &PublicationOps::SYSTEM,
     )
     .map_err(PublishFailure::into_io)
 }
@@ -227,6 +228,7 @@ fn publish_file_with(
 pub(crate) struct PublicationOps {
     pub(crate) sync: fn(&File) -> io::Result<()>,
     pub(crate) rename: fn(&Dir, &str, &Path) -> io::Result<()>,
+    pub(crate) write_fallback: fn(&mut File, &[u8]) -> io::Result<()>,
     pub(crate) remove_partial: fn(&Dir, &Path) -> io::Result<()>,
 }
 
@@ -234,6 +236,7 @@ impl PublicationOps {
     pub(crate) const SYSTEM: Self = Self {
         sync: File::sync_all,
         rename: publish_new,
+        write_fallback: Write::write_all,
         remove_partial: |dir, path| dir.remove_file(path),
     };
 }
@@ -268,7 +271,7 @@ fn publish_tracked(
     rename: impl FnOnce() -> io::Result<()>,
     open_source: impl FnOnce() -> io::Result<File>,
     fallback: impl FnOnce(&File) -> io::Result<()>,
-    remove_partial: fn(&Dir, &Path) -> io::Result<()>,
+    ops: &PublicationOps,
 ) -> Result<(), PublishFailure> {
     checkpoint()?;
     match rename() {
@@ -294,22 +297,23 @@ fn publish_tracked(
         &mut options,
         cap_std::fs::PermissionsExt::mode(&metadata.permissions()) & 0o666,
     );
-    // A cancellation before the first write must not strand an empty file
-    // whose identity has never been recorded.
+    // Read first so a read failure or cancellation cannot strand an
+    // empty, unrecorded destination.
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut n = source.read(&mut buffer)?;
     checkpoint()?;
     let mut output = parent.open_with(destination, &options)?;
     let result = (|| {
-        let mut buffer = vec![0; 1024 * 1024];
         let mut copied = 0;
         let mut on_first = Some(fallback);
         loop {
-            let n = source.read(&mut buffer)?;
-            write_chunk(&mut output, &buffer[..n], &mut on_first)?;
+            write_chunk(&mut output, &buffer[..n], &mut on_first, ops.write_fallback)?;
             if n == 0 {
                 break;
             }
             copied += n as u64;
             checkpoint()?;
+            n = source.read(&mut buffer)?;
         }
         if copied != metadata.len() {
             return Err(io::Error::new(
@@ -324,7 +328,7 @@ fn publish_tracked(
     // alive through cleanup and check the current identity before unlinking.
     let cleanup = file_identity(&output).and_then(|id| {
         if still_owned(parent, destination, id)? {
-            remove_partial(parent, destination)?;
+            (ops.remove_partial)(parent, destination)?;
         }
         Ok(())
     });
