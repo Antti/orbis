@@ -566,6 +566,7 @@ fn extract(
 ) -> Result<Outcome> {
     let report = extract_paths(&mut pkg, &output, resume, scope, paths, progress)?;
     let incomplete = !report.skipped.is_empty();
+    let unit = if report.files == 1 { "file" } else { "files" };
     let is_base = paths.is_empty()
         && !incomplete
         && install::base_metadata(&output)
@@ -581,19 +582,24 @@ fn extract(
         .into(),
         message: if incomplete {
             format!(
-                "Extracted {} files. Skipped entries: {}. Review the warnings; this output is incomplete.",
+                "Extracted {} {unit}. Skipped entries: {}. Review the warnings for details.",
                 report.files,
                 report.skipped.len()
             )
         } else {
             format!(
-                "Extracted {} files ({}).",
+                "Extracted {} {unit} ({}).",
                 report.files,
                 human_size(report.bytes)
             )
         },
         output: if is_base {
             OutputFolder::ExtractedGame(output)
+        } else if !incomplete && let [item] = paths {
+            // Open the containing directory, never the extracted file itself.
+            let mut folder = output.join(item);
+            folder.pop();
+            OutputFolder::Directory(folder)
         } else {
             OutputFolder::Directory(output)
         },

@@ -23,6 +23,54 @@ pub(super) fn finish(app: &mut OrbisApp) {
 }
 
 #[test]
+fn extraction_folders_survive_relaunch_and_fall_back_when_unavailable() {
+    #[derive(Default)]
+    struct Memory(std::collections::HashMap<String, String>);
+    impl eframe::Storage for Memory {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("game.pkg");
+    fs::write(&path, features::signed_pkg()).unwrap();
+    let games = temp.path().join("Games");
+    let assets = temp.path().join("Extra files");
+    fs::create_dir(&games).unwrap();
+    fs::create_dir(&assets).unwrap();
+    let mut storage = Memory::default();
+    let mut app = OrbisApp::default();
+    app.destinations.package = Some(games.clone().into_os_string());
+    app.destinations.contents = Some(assets.clone().into_os_string());
+    app.save(&mut storage);
+    assert_eq!(storage.0.len(), 1);
+    assert!(!app.persist_egui_memory());
+
+    let mut app = OrbisApp::default();
+    app.restore_destinations(&storage);
+    app.open(path.clone());
+    finish(&mut app);
+    assert_eq!(app.parent.as_deref(), Some(games.as_path()));
+    assert_eq!(app.contents_destination(), Some(assets.as_path()));
+
+    fs::remove_dir(&assets).unwrap();
+    assert_eq!(app.contents_destination(), Some(games.as_path()));
+    fs::remove_dir(&games).unwrap();
+    app.open(path);
+    finish(&mut app);
+    assert_eq!(app.parent.as_deref(), Some(temp.path()));
+    assert_eq!(app.contents_destination(), Some(temp.path()));
+}
+
+#[test]
 fn passcodes_are_accepted_only_after_validation_and_cleared_for_another_package() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("locked.pkg");

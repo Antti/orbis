@@ -28,16 +28,18 @@ fn main() -> eframe::Result {
             .with_icon(eframe::egui::IconData::default())
             .with_app_id("io.github.Antti.Orbis.Desktop"),
         centered: true,
+        persist_window: false,
         ..Default::default()
     };
     let result = eframe::run_native(
         "Orbis",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(app::OrbisApp::new(
-                &cc.egui_ctx,
-                path.map(Into::into),
-            )))
+            let mut app = app::OrbisApp::new(&cc.egui_ctx, path.map(Into::into));
+            if let Some(storage) = cc.storage {
+                app.restore_destinations(storage);
+            }
+            Ok(Box::new(app))
         }),
     );
     if let Err(error) = &result {

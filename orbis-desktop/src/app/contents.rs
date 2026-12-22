@@ -4,11 +4,17 @@ use crate::{
     theme,
 };
 use orbis_cli::ExtractionScope;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
+
+pub(super) enum Selection {
+    Checked,
+    Row(usize),
+}
 
 pub(super) enum BrowserAction {
     Stay,
     Back,
+    Extract(Selection),
     #[cfg(target_os = "macos")]
     Drag(crate::drag::Item),
 }
@@ -64,30 +70,35 @@ impl ContentsBrowser {
         }
     }
 
-    pub(super) fn footer(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> Option<Operation> {
-        let mut output = None;
+    pub(super) fn extract_to(&self, selection: Selection, output: PathBuf) -> Option<Operation> {
+        let single;
+        let paths = match selection {
+            Selection::Checked => &self.selected,
+            Selection::Row(index) => {
+                single = BTreeSet::from([self.contents.items.get(index)?.path.clone()]);
+                &single
+            }
+        };
+        self.contents.extract_selected(self.scope, paths, output)
+    }
+
+    pub(super) fn footer(&mut self, ui: &mut egui::Ui) -> Option<Selection> {
         ui.horizontal(|ui| {
             ui.label(format!("{} selected", self.selected.len()));
             if !self.selected.is_empty() && ui.link("Clear selection").clicked() {
                 self.selected.clear();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        !self.selected.is_empty(),
-                        theme::primary("Extract selected…"),
-                    )
-                    .clicked()
-                {
-                    output = rfd::FileDialog::new()
-                        .set_parent(frame)
-                        .set_title("Extract selected paths into this folder")
-                        .pick_folder();
-                }
-            });
-        });
-        self.contents
-            .extract_selected(self.scope, &self.selected, output?)
+                ui.add_enabled(
+                    !self.selected.is_empty(),
+                    theme::primary("Extract selected…"),
+                )
+                .clicked()
+                .then_some(Selection::Checked)
+            })
+            .inner
+        })
+        .inner
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui) -> BrowserAction {
@@ -167,6 +178,7 @@ impl ContentsBrowser {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         let height = ui.spacing().interact_size.y;
+        let mut action = BrowserAction::Stay;
         #[cfg(target_os = "macos")]
         let mut dragged = None;
         scroll.show_rows(ui, height, self.matches.len(), |ui, range| {
@@ -191,8 +203,10 @@ impl ContentsBrowser {
                         ExtractionScope::All => {}
                     }
                 }
-                let toggled = ui
-                    .horizontal(|ui| {
+                // Keep the menu bound to this entry when the filtered rows change.
+                let row = ui.push_id(index, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(ui.available_width());
                         let width = (ui.available_width() - 90.0).max(0.0);
                         let changed = ui
                             .allocate_ui_with_layout(
@@ -217,14 +231,14 @@ impl ContentsBrowser {
                                         } else {
                                             response.interact(egui::Sense::drag())
                                         };
-                                        let drag = drag.on_hover_text(format!("{}\nDrag to Finder to extract", item.path))
+                                        let drag = drag.on_hover_text(format!("{}\nDrag to Finder or right-click to extract", item.path))
                                             .on_hover_cursor(egui::CursorIcon::Grab);
                                         if drag.drag_started_by(egui::PointerButton::Primary) {
                                             dragged = Some(index);
                                         }
                                     }
                                     #[cfg(not(target_os = "macos"))]
-                                    let response = response.on_hover_text(&item.path);
+                                    let response = response.on_hover_text(format!("{}\nRight-click to extract", item.path));
                                     response.changed()
                                 },
                             )
@@ -239,8 +253,17 @@ impl ContentsBrowser {
                         }
                         changed
                     })
-                    .inner;
-                if toggled {
+                    .inner
+                });
+                if ui.is_enabled() && !needs_layer {
+                    row.response.container_context_menu(|ui| {
+                        if ui.button("Extract to…").clicked() {
+                            ui.close();
+                            action = BrowserAction::Extract(Selection::Row(index));
+                        }
+                    });
+                }
+                if row.inner {
                     self.set_selected(index, checked);
                 }
             }
@@ -259,7 +282,7 @@ impl ContentsBrowser {
                 },
             });
         }
-        BrowserAction::Stay
+        action
     }
 }
 
@@ -279,9 +302,7 @@ mod tests {
 
     fn extraction(app: &OrbisApp, output: &Path) -> Option<Operation> {
         let browser = app.contents.as_ref().unwrap();
-        browser
-            .contents
-            .extract_selected(browser.scope, &browser.selected, output.to_owned())
+        browser.extract_to(Selection::Checked, output.to_owned())
     }
 
     fn open_browser(path: &Path) -> OrbisApp {
@@ -325,6 +346,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn drag_row(browser: &mut ContentsBrowser, name: &str) -> crate::drag::Item {
+        let BrowserAction::Drag(item) =
+            interact_with_row(browser, name, egui::PointerButton::Primary)
+        else {
+            panic!("expected an outgoing drag")
+        };
+        item
+    }
+
+    fn interact_with_row(
+        browser: &mut ContentsBrowser,
+        name: &str,
+        button: egui::PointerButton,
+    ) -> BrowserAction {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut render = |events| {
@@ -341,31 +375,124 @@ mod tests {
             output.textures_delta.clear();
             (action, output.platform_output.accesskit_update.unwrap())
         };
-        let (_, tree) = render(vec![]);
-        let rect = tree
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some(name))
-            .unwrap()
-            .1
-            .bounds()
-            .unwrap();
-        let pos = egui::pos2((rect.x0 + 8.0) as f32, ((rect.y0 + rect.y1) / 2.0) as f32);
-        let (pressed, _) = render(vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            },
-        ]);
-        assert!(matches!(pressed, BrowserAction::Stay));
-        let (drag, _) = render(vec![egui::Event::PointerMoved(pos + egui::vec2(20.0, 0.0))]);
-        let BrowserAction::Drag(item) = drag else {
-            panic!("expected an outgoing drag")
+        let position = |tree: &egui::accesskit::TreeUpdate, name: &str| {
+            let rect = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(name))?
+                .1
+                .bounds()?;
+            Some(egui::pos2(
+                (rect.x0 + 8.0) as f32,
+                ((rect.y0 + rect.y1) / 2.0) as f32,
+            ))
         };
-        item
+        let pointer = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let pos = position(&render(vec![]).1, name).unwrap();
+        assert!(matches!(
+            render(pointer(pos, button, true)).0,
+            BrowserAction::Stay
+        ));
+        if button == egui::PointerButton::Primary {
+            return render(vec![egui::Event::PointerMoved(pos + egui::vec2(20.0, 0.0))]).0;
+        }
+        render(pointer(pos, button, false));
+        let Some(menu) = position(&render(vec![]).1, "Extract to…") else {
+            return BrowserAction::Stay;
+        };
+        render(pointer(menu, egui::PointerButton::Primary, true));
+        render(pointer(menu, egui::PointerButton::Primary, false)).0
+    }
+
+    #[test]
+    fn right_click_extracts_only_the_filtered_child_and_preserves_checked_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        fs::write(&path, common::pkg_with_sce_sys_file("payload.txt", b"game")).unwrap();
+        let mut app = open_browser(&path);
+        click(&mut app, "sce_sys/");
+        let browser = app.contents.as_mut().unwrap();
+        browser.query = "payload".into();
+        browser.filter();
+        let BrowserAction::Extract(selection) = interact_with_row(
+            browser,
+            "sce_sys/payload.txt",
+            egui::PointerButton::Secondary,
+        ) else {
+            panic!("expected the row's extraction action")
+        };
+        let output = temp.path().join("out");
+        app.extract_contents_to(selection, output.clone());
+        finish(&mut app);
+        assert_eq!(app.contents_destination(), Some(output.as_path()));
+        assert_eq!(
+            fs::read(output.join("sce_sys/payload.txt")).unwrap(),
+            b"game"
+        );
+        assert!(!output.join("sce_sys/param.sfo").exists());
+        let notice = app.notice.as_ref().unwrap();
+        assert!(notice.message.starts_with("Extracted 1 file ("));
+        assert_eq!(
+            notice.output.as_ref().unwrap().path(),
+            output.join("sce_sys")
+        );
+        assert!(
+            frame(&mut app, Default::default())
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Show in file manager"))
+        );
+        click(&mut app, "Done");
+        let browser = app.contents.as_ref().unwrap();
+        assert_eq!(browser.query, "payload");
+        assert_eq!(browser.selected, BTreeSet::from(["sce_sys".to_owned()]));
+    }
+
+    #[test]
+    fn right_click_extracts_a_whole_folder_without_changing_the_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.pkg");
+        fs::write(&path, common::pkg_with_sce_sys_file("payload.txt", b"game")).unwrap();
+        let mut app = open_browser(&path);
+        click(&mut app, "sce_sys/param.sfo");
+        let browser = app.contents.as_mut().unwrap();
+        let BrowserAction::Extract(selection) =
+            interact_with_row(browser, "sce_sys/", egui::PointerButton::Secondary)
+        else {
+            panic!("expected the folder's extraction action")
+        };
+        let output = temp.path().join("out");
+        app.extract_contents_to(selection, output.clone());
+        finish(&mut app);
+        let notice = app.notice.as_ref().unwrap();
+        let count = fs::read_dir(output.join("sce_sys")).unwrap().count();
+        assert!(
+            notice
+                .message
+                .starts_with(&format!("Extracted {count} files (")),
+            "{}",
+            notice.message
+        );
+        assert_eq!(notice.output.as_ref().unwrap().path(), output);
+        assert_eq!(
+            app.contents.as_ref().unwrap().selected,
+            BTreeSet::from(["sce_sys/param.sfo".to_owned()])
+        );
+        assert_eq!(
+            fs::read(output.join("sce_sys/payload.txt")).unwrap(),
+            b"game"
+        );
+        assert_eq!(fs::read(output.join("sce_sys/param.sfo")).unwrap(), b"NEW");
     }
 
     #[test]
@@ -614,6 +741,14 @@ mod tests {
                 "{label}"
             );
         }
+        assert!(matches!(
+            interact_with_row(
+                app.contents.as_mut().unwrap(),
+                "sce_sys/",
+                egui::PointerButton::Secondary
+            ),
+            BrowserAction::Stay
+        ));
         for (source, expected) in [
             ("Package metadata", b"NEW".as_slice()),
             ("Game filesystem", b"game copy".as_slice()),

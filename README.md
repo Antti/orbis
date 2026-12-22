@@ -22,9 +22,12 @@ Drop a PS4 PKG onto the window. Check the title and version, choose a destinatio
 and folder name, then click **Extract files**. To continue an interrupted
 extraction, select the same output and turn on **Resume an unfinished extraction**.
 
-Source builds also offer **Browse contents…** to search the PKG and extract
-individual files or folders. After a complete base-game extraction, **Open game
-folder in Orbis** shows the installed version and lets you add an update.
+In source builds, open **Browse contents…**, right-click a file or folder, and
+choose **Extract to…**. For several items, check their boxes and click
+**Extract selected…**. Both options preserve the package’s folder structure.
+
+After a complete base-game extraction, **Open game folder in Orbis** shows the
+installed version and lets you add an update.
 
 <img src="assets/screenshots/package.png" width="640" alt="PS4Load package summary with Browse contents beside the title and Games/LOAD00044 selected for full extraction">
 

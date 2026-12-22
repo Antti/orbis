@@ -14,6 +14,7 @@ mod view;
 use game::FolderView;
 use orbis_cli::install::{DirectoryReport, ExportTarget, GameTarget, InstallMode};
 use std::{
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -81,12 +82,31 @@ impl UpdateBase {
     }
 }
 
+// Persist only folders chosen in extraction dialogs. OsString preserves non-UTF-8 paths.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct ExtractionDestinations {
+    package: Option<OsString>,
+    contents: Option<OsString>,
+}
+
+impl ExtractionDestinations {
+    const KEY: &str = "extraction_destinations";
+
+    fn remembered(folder: Option<&OsStr>) -> Option<&Path> {
+        folder
+            .map(Path::new)
+            .filter(|p| p.is_absolute() && p.is_dir())
+    }
+}
+
 #[derive(Default)]
 pub struct OrbisApp {
     ctx: egui::Context,
     package: Option<PackageInfo>,
     artwork: Option<egui::TextureHandle>,
     contents: Option<contents::ContentsBrowser>,
+    destinations: ExtractionDestinations,
     action: Action,
     parent: Option<PathBuf>,
     folder_name: String,
@@ -111,6 +131,11 @@ pub struct OrbisApp {
 }
 
 impl OrbisApp {
+    pub fn restore_destinations(&mut self, storage: &dyn eframe::Storage) {
+        self.destinations =
+            eframe::get_value(storage, ExtractionDestinations::KEY).unwrap_or_default();
+    }
+
     pub fn new(ctx: &egui::Context, path: Option<PathBuf>) -> Self {
         crate::theme::configure(ctx);
         let mut app = Self {
@@ -128,6 +153,20 @@ impl OrbisApp {
             self.open_game(path);
         } else {
             self.open_package(path, UpdateBase::default());
+        }
+    }
+
+    fn contents_destination(&self) -> Option<&Path> {
+        ExtractionDestinations::remembered(self.destinations.contents.as_deref())
+            .or(self.parent.as_deref())
+    }
+
+    fn extract_contents_to(&mut self, selection: contents::Selection, output: PathBuf) {
+        if let Some(browser) = &self.contents
+            && let Some(operation) = browser.extract_to(selection, output.clone())
+        {
+            self.destinations.contents = Some(output.into_os_string());
+            self.start(operation);
         }
     }
 
@@ -269,7 +308,10 @@ impl OrbisApp {
                         Action::Extract
                     };
                     self.folder_name = operations::suggested_folder(&info);
-                    self.parent = info.path().parent().map(PathBuf::from);
+                    self.parent =
+                        ExtractionDestinations::remembered(self.destinations.package.as_deref())
+                            .or_else(|| info.path().parent())
+                            .map(PathBuf::from);
                 } else if self.action == Action::Update
                     && !info.update.readiness.has_update_metadata()
                 {
@@ -471,6 +513,14 @@ impl OrbisApp {
 }
 
 impl eframe::App for OrbisApp {
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, ExtractionDestinations::KEY, &self.destinations);
+    }
+
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
         if let Some(pos) = self.native_drag_position.take() {
             // The native session owns the rest of the gesture. Its mouse-up can

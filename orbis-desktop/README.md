@@ -28,11 +28,17 @@ flagged before extraction. macOS installer `.pkg` files cannot be read by Orbis.
   checked before reuse; conflicting files remain untouched. After a complete
   base-game extraction, **Open game folder in Orbis** opens its status (added after v0.6.0).
 - **Browse contents…** (added after v0.6.0) lists paths and file sizes on demand.
-  Search for a name such as `param.sfo`, select files or a folder, then click
-  **Extract selected…** and choose a destination. Files keep their paths within
-  the package. Selecting a folder includes all its contents, even when a search
-  hides some of them. Matching destination files are reused and conflicts are
-  preserved. If one source is unreadable, you can still browse and extract
+  Right-click a file or folder and choose **Extract to…** to extract just that
+  item without changing the checked boxes. For several items, check their boxes
+  and click **Extract selected…**. Both actions keep package paths, so extracting
+  `sce_sys/param.sfo` into `Files` creates `Files/sce_sys/param.sfo`.
+
+  Orbis remembers the last folder you chose here separately from the destination
+  for full packages. If a saved folder is unavailable, you can choose another.
+  Folder extraction includes all descendants, even those hidden by a search.
+  Orbis reuses matching files and preserves conflicts.
+
+  If one source is unreadable, you can still browse and extract
   files from the other. If the same path occurs in both sources,
   choose **Package metadata** or **Game filesystem** to extract the copy you want.
   Switching sources clears the selection. If you replace the PKG, use **Open
@@ -89,7 +95,8 @@ flagged before extraction. macOS installer `.pkg` files cannot be read by Orbis.
   export manifest is damaged. **Back** returns to export verification.
 - **Cancel:** stops cooperatively between work chunks. Completed extraction files
   remain. Closing during work offers to cancel and waits for cleanup before exit.
-- **Show in folder:** opens the output directory after extraction or installation.
+- **Show in file manager** opens the folder containing a single extracted item.
+  For multiple selections, a full package or an installation, it opens the output folder.
 
 ## Verification, passcodes, and export (v0.5.0)
 
