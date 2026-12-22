@@ -15,11 +15,77 @@ pub(super) fn opened_game(app: &OrbisApp) -> &game::GameFolder {
 
 pub(super) fn finish(app: &mut OrbisApp) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while app.job.is_some() {
+    while app.job.is_some() || app.folders.checking() {
         assert!(Instant::now() < deadline, "desktop worker did not finish");
         app.poll();
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+pub(super) fn checked_folder(check: folders::FolderCheck) -> Option<PathBuf> {
+    loop {
+        if let std::task::Poll::Ready(path) = check.poll() {
+            return path;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn extraction_folders_survive_relaunch_and_fall_back_when_unavailable() {
+    #[derive(Default)]
+    struct Memory(std::collections::HashMap<String, String>);
+    impl eframe::Storage for Memory {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("game.pkg");
+    fs::write(&path, features::signed_pkg()).unwrap();
+    let games = temp.path().join("Games");
+    let assets = temp.path().join("Extra files");
+    fs::create_dir(&games).unwrap();
+    fs::create_dir(&assets).unwrap();
+    let mut storage = Memory::default();
+    let mut app = OrbisApp::default();
+    app.destinations.package = Some(games.clone().into_os_string());
+    app.destinations.contents = Some(assets.clone().into_os_string());
+    app.save(&mut storage);
+    assert_eq!(storage.0.len(), 1);
+    assert!(!app.persist_egui_memory());
+
+    let mut app = OrbisApp::default();
+    app.restore_destinations(&storage);
+    app.open(path.clone());
+    finish(&mut app);
+    assert_eq!(app.parent.as_deref(), Some(games.as_path()));
+    assert_eq!(
+        checked_folder(app.contents_destination()),
+        Some(assets.clone())
+    );
+
+    fs::remove_dir(&assets).unwrap();
+    assert_eq!(
+        checked_folder(app.contents_destination()),
+        Some(games.clone())
+    );
+    fs::remove_dir(&games).unwrap();
+    app.open(path);
+    finish(&mut app);
+    assert_eq!(app.parent.as_deref(), Some(temp.path()));
+    assert_eq!(
+        checked_folder(app.contents_destination()).as_deref(),
+        Some(temp.path())
+    );
 }
 
 #[test]

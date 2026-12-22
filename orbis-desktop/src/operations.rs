@@ -247,6 +247,8 @@ impl Operation {
 pub enum OutputFolder {
     Directory(PathBuf),
     ExtractedGame(PathBuf),
+    /// Keep the full item path so Finder can reveal it without opening a bundle.
+    Containing(PathBuf),
 }
 
 #[derive(Debug)]
@@ -259,6 +261,7 @@ impl OutputFolder {
     pub fn path(&self) -> &Path {
         match self {
             Self::Directory(path) | Self::ExtractedGame(path) => path,
+            Self::Containing(item) => item.parent().expect("an extracted item has a parent"),
         }
     }
 }
@@ -566,6 +569,7 @@ fn extract(
 ) -> Result<Outcome> {
     let report = extract_paths(&mut pkg, &output, resume, scope, paths, progress)?;
     let incomplete = !report.skipped.is_empty();
+    let unit = if report.files == 1 { "file" } else { "files" };
     let is_base = paths.is_empty()
         && !incomplete
         && install::base_metadata(&output)
@@ -581,19 +585,21 @@ fn extract(
         .into(),
         message: if incomplete {
             format!(
-                "Extracted {} files. Skipped entries: {}. Review the warnings; this output is incomplete.",
+                "Extracted {} {unit}. Skipped entries: {}. Review the warnings for details.",
                 report.files,
                 report.skipped.len()
             )
         } else {
             format!(
-                "Extracted {} files ({}).",
+                "Extracted {} {unit} ({}).",
                 report.files,
                 human_size(report.bytes)
             )
         },
         output: if is_base {
             OutputFolder::ExtractedGame(output)
+        } else if !incomplete && let [item] = paths {
+            OutputFolder::Containing(output.join(item))
         } else {
             OutputFolder::Directory(output)
         },

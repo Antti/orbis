@@ -5,15 +5,18 @@ use crate::{
 use eframe::egui;
 
 mod contents;
+mod folders;
 mod game;
 #[cfg(test)]
 mod tests;
 mod tools;
 mod update;
 mod view;
+use folders::{FolderTarget, Folders};
 use game::FolderView;
 use orbis_cli::install::{DirectoryReport, ExportTarget, GameTarget, InstallMode};
 use std::{
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -81,14 +84,32 @@ impl UpdateBase {
     }
 }
 
+// Persist only folders chosen in extraction dialogs. OsString preserves non-UTF-8 paths.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct ExtractionDestinations {
+    package: Option<OsString>,
+    contents: Option<OsString>,
+}
+
+impl ExtractionDestinations {
+    const KEY: &str = "extraction_destinations";
+
+    fn remembered(folder: Option<&OsStr>) -> Option<&Path> {
+        folder.map(Path::new).filter(|p| p.is_absolute())
+    }
+}
+
 #[derive(Default)]
 pub struct OrbisApp {
     ctx: egui::Context,
     package: Option<PackageInfo>,
     artwork: Option<egui::TextureHandle>,
     contents: Option<contents::ContentsBrowser>,
+    destinations: ExtractionDestinations,
     action: Action,
     parent: Option<PathBuf>,
+    folders: Folders,
     folder_name: String,
     resume: bool,
     base: UpdateBase,
@@ -111,6 +132,11 @@ pub struct OrbisApp {
 }
 
 impl OrbisApp {
+    pub fn restore_destinations(&mut self, storage: &dyn eframe::Storage) {
+        self.destinations =
+            eframe::get_value(storage, ExtractionDestinations::KEY).unwrap_or_default();
+    }
+
     pub fn new(ctx: &egui::Context, path: Option<PathBuf>) -> Self {
         crate::theme::configure(ctx);
         let mut app = Self {
@@ -131,6 +157,15 @@ impl OrbisApp {
         }
     }
 
+    fn extract_contents_to(&mut self, selection: contents::Selection, output: PathBuf) {
+        if let Some(browser) = &self.contents
+            && let Some(operation) = browser.extract_to(selection, output.clone())
+        {
+            self.destinations.contents = Some(output.into_os_string());
+            self.start(operation);
+        }
+    }
+
     fn reset_package(&mut self, base: UpdateBase) {
         self.passcode = None;
         self.pending_passcode = None;
@@ -141,6 +176,7 @@ impl OrbisApp {
         self.contents = None;
         self.artwork = None;
         self.parent = None;
+        self.folders.reset();
         if !matches!((&self.base, &base), (UpdateBase::Game(old), UpdateBase::Game(new)) if old.path() == new.path())
         {
             self.mode = InstallMode::Separate;
@@ -241,6 +277,7 @@ impl OrbisApp {
     }
 
     fn poll(&mut self) {
+        self.poll_parent();
         if !self.job.as_ref().is_some_and(Job::is_finished) {
             return;
         }
@@ -269,7 +306,7 @@ impl OrbisApp {
                         Action::Extract
                     };
                     self.folder_name = operations::suggested_folder(&info);
-                    self.parent = info.path().parent().map(PathBuf::from);
+                    self.restore_parent(info.path());
                 } else if self.action == Action::Update
                     && !info.update.readiness.has_update_metadata()
                 {
@@ -471,6 +508,14 @@ impl OrbisApp {
 }
 
 impl eframe::App for OrbisApp {
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, ExtractionDestinations::KEY, &self.destinations);
+    }
+
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
         if let Some(pos) = self.native_drag_position.take() {
             // The native session owns the rest of the gesture. Its mouse-up can
@@ -502,7 +547,11 @@ impl eframe::App for OrbisApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.job.is_none() && !self.close_after_job {
+        if self.folders.picking() {
+            // The selection belongs to this dialog until it returns or is cancelled.
+            ui.disable();
+            self.poll_picker(frame);
+        } else if self.job.is_none() && !self.close_after_job {
             // Consume drops during painting, not logic: logic can also run with
             // the previous frame's input while the window is hidden.
             let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
@@ -545,6 +594,9 @@ impl eframe::App for OrbisApp {
             });
         }
         self.render(ui, frame);
+        if self.folders.checking() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
