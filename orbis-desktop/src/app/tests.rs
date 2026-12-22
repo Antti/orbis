@@ -15,14 +15,14 @@ pub(super) fn opened_game(app: &OrbisApp) -> &game::GameFolder {
 
 pub(super) fn finish(app: &mut OrbisApp) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while app.job.is_some() || app.saved_parent.is_some() {
+    while app.job.is_some() || app.folders.checking() {
         assert!(Instant::now() < deadline, "desktop worker did not finish");
         app.poll();
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-pub(super) fn checked_folder(check: FolderCheck) -> Option<PathBuf> {
+pub(super) fn checked_folder(check: folders::FolderCheck) -> Option<PathBuf> {
     loop {
         if let std::task::Poll::Ready(path) = check.poll() {
             return path;

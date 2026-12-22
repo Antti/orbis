@@ -3,6 +3,8 @@
 mod app;
 #[cfg(target_os = "macos")]
 mod drag;
+#[cfg(target_os = "macos")]
+mod macos;
 mod operations;
 mod theme;
 mod worker;

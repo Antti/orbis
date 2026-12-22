@@ -365,11 +365,8 @@ impl OrbisApp {
                 ui.label(muted(ui, "Full verification reads the package and checks stored hashes, supported HMACs, and file readability. Metadata only excludes game data. Missing checks produce an incomplete result.").size(13.0));
             }
             Action::Extract => {
-                if let Some(picker) =
-                    folder_picker(ui, FolderTarget::Package, self.parent.as_deref())
-                {
-                    self.picker = Some(picker);
-                }
+                self.folders
+                    .button(ui, FolderTarget::Package, self.parent.as_deref());
                 ui.horizontal(|ui| {
                     ui.label(muted(ui, "Folder name"));
                     ui.add(
@@ -407,11 +404,9 @@ impl OrbisApp {
                     self.update_target_changed();
                 }
                 ui.add_space(5.0);
-                if matches!(self.base, UpdateBase::Pick(_))
-                    && let Some(picker) =
-                        folder_picker(ui, FolderTarget::UpdateBase, self.base.path())
-                {
-                    self.picker = Some(picker);
+                if matches!(self.base, UpdateBase::Pick(_)) {
+                    self.folders
+                        .button(ui, FolderTarget::UpdateBase, self.base.path());
                 }
                 if let Some(plan) = self.update_target.preview() {
                     ui.add_space(4.0);
@@ -724,31 +719,31 @@ pub(super) fn path_label(ui: &mut egui::Ui, path: &Path, prefix: &str) {
         .on_hover_text(&full);
 }
 
-pub(super) fn folder_picker(
-    ui: &mut egui::Ui,
-    target: FolderTarget,
-    path: Option<&Path>,
-) -> Option<FolderPicker> {
-    let clicked = ui
-        .horizontal(|ui| {
-            ui.label(heading(target.title(), 13.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let browse = ui.button("Browse…");
-                let text = path
-                    .as_ref()
-                    .map_or_else(|| "Choose a folder".into(), |p| p.display().to_string());
-                let field = ui
-                    .add_sized(
-                        [ui.available_width(), 32.0],
-                        egui::Button::new(RichText::new(&text).size(13.0)).truncate(),
-                    )
-                    .on_hover_text(text);
-                browse.clicked() || field.clicked()
+impl Folders {
+    pub(super) fn button(&mut self, ui: &mut egui::Ui, target: FolderTarget, path: Option<&Path>) {
+        let clicked = ui
+            .horizontal(|ui| {
+                ui.label(heading(target.title(), 13.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let browse = ui.button("Browse…");
+                    let text = path
+                        .as_ref()
+                        .map_or_else(|| "Choose a folder".into(), |p| p.display().to_string());
+                    let field = ui
+                        .add_sized(
+                            [ui.available_width(), 32.0],
+                            egui::Button::new(RichText::new(&text).size(13.0)).truncate(),
+                        )
+                        .on_hover_text(text);
+                    browse.clicked() || field.clicked()
+                })
+                .inner
             })
-            .inner
-        })
-        .inner;
-    clicked.then(|| FolderPicker::new(target, FolderCheck::new([path])))
+            .inner;
+        if clicked {
+            self.pick(target, path);
+        }
+    }
 }
 
 pub(super) fn warning(ui: &mut egui::Ui, message: &str) {

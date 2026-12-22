@@ -1,4 +1,4 @@
-use super::view::{folder_picker, path_label, warning};
+use super::view::{path_label, warning};
 use super::*;
 use crate::theme::{self, heading, muted};
 
@@ -219,18 +219,13 @@ impl OrbisApp {
         ui.add_space(10.0);
         let state = self.export.as_mut().unwrap();
         let mut changed = false;
-        if let Some(picker) = folder_picker(
+        self.folders.button(
             ui,
             FolderTarget::ExportBase,
             state.base.as_ref().map(GameTarget::path),
-        ) {
-            self.picker = Some(picker);
-        }
-        if let Some(picker) =
-            folder_picker(ui, FolderTarget::ExportDestination, state.parent.as_deref())
-        {
-            self.picker = Some(picker);
-        }
+        );
+        self.folders
+            .button(ui, FolderTarget::ExportDestination, state.parent.as_deref());
         ui.horizontal(|ui| {
             ui.label("Folder name");
             changed |= ui.text_edit_singleline(&mut state.name).changed();

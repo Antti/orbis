@@ -9,13 +9,12 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource,
-    NSEvent, NSEventType, NSFilePromiseProvider, NSFilePromiseProviderDelegate, NSImage, NSView,
+    NSEvent, NSEventType, NSFilePromiseProvider, NSFilePromiseProviderDelegate, NSImage,
 };
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSOperationQueue, NSPoint, NSProcessInfo, NSRect, NSSize,
     NSString, NSURL, ns_string,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::mpsc::{self, Sender};
 
 struct Promise {
@@ -163,11 +162,7 @@ pub(super) fn begin(
     requests: Sender<DropRequest>,
 ) -> Result<()> {
     let mtm = MainThreadMarker::new().ok_or("A Finder drag must start on the main thread.")?;
-    let RawWindowHandle::AppKit(handle) = frame.window_handle()?.as_raw() else {
-        return Err("Finder dragging requires an AppKit window".into());
-    };
-    // eframe owns this NSView throughout this main-thread call.
-    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let view = crate::macos::view(frame, mtm)?;
     let window = view.window().ok_or("The source view has no window.")?;
     if NSEvent::pressedMouseButtons() & 1 == 0 {
         return Err("Drag the item with the primary mouse button held down.".into());

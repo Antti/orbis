@@ -12,7 +12,7 @@ mod tests;
 mod tools;
 mod update;
 mod view;
-use folders::{FolderCheck, FolderPicker, FolderTarget};
+use folders::{FolderTarget, Folders};
 use game::FolderView;
 use orbis_cli::install::{DirectoryReport, ExportTarget, GameTarget, InstallMode};
 use std::{
@@ -109,8 +109,7 @@ pub struct OrbisApp {
     destinations: ExtractionDestinations,
     action: Action,
     parent: Option<PathBuf>,
-    saved_parent: Option<FolderCheck>,
-    picker: Option<FolderPicker>,
+    folders: Folders,
     folder_name: String,
     resume: bool,
     base: UpdateBase,
@@ -158,11 +157,6 @@ impl OrbisApp {
         }
     }
 
-    fn contents_destination(&self) -> FolderCheck {
-        let saved = ExtractionDestinations::remembered(self.destinations.contents.as_deref());
-        FolderCheck::new([saved, self.parent.as_deref()])
-    }
-
     fn extract_contents_to(&mut self, selection: contents::Selection, output: PathBuf) {
         if let Some(browser) = &self.contents
             && let Some(operation) = browser.extract_to(selection, output.clone())
@@ -182,7 +176,7 @@ impl OrbisApp {
         self.contents = None;
         self.artwork = None;
         self.parent = None;
-        self.saved_parent = None;
+        self.folders.reset();
         if !matches!((&self.base, &base), (UpdateBase::Game(old), UpdateBase::Game(new)) if old.path() == new.path())
         {
             self.mode = InstallMode::Separate;
@@ -283,13 +277,7 @@ impl OrbisApp {
     }
 
     fn poll(&mut self) {
-        if let Some(check) = &self.saved_parent
-            && let std::task::Poll::Ready(path) = check.poll()
-        {
-            self.saved_parent = None;
-            self.parent =
-                path.or_else(|| self.package.as_ref()?.path().parent().map(PathBuf::from));
-        }
+        self.poll_parent();
         if !self.job.as_ref().is_some_and(Job::is_finished) {
             return;
         }
@@ -318,13 +306,7 @@ impl OrbisApp {
                         Action::Extract
                     };
                     self.folder_name = operations::suggested_folder(&info);
-                    if let Some(path) =
-                        ExtractionDestinations::remembered(self.destinations.package.as_deref())
-                    {
-                        self.saved_parent = Some(FolderCheck::new([Some(path)]));
-                    } else {
-                        self.parent = info.path().parent().map(PathBuf::from);
-                    }
+                    self.restore_parent(info.path());
                 } else if self.action == Action::Update
                     && !info.update.readiness.has_update_metadata()
                 {
@@ -565,7 +547,7 @@ impl eframe::App for OrbisApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.picker.is_some() {
+        if self.folders.picking() {
             // The selection belongs to this dialog until it returns or is cancelled.
             ui.disable();
             self.poll_picker(frame);
@@ -612,7 +594,7 @@ impl eframe::App for OrbisApp {
             });
         }
         self.render(ui, frame);
-        if self.saved_parent.is_some() || self.picker.is_some() {
+        if self.folders.checking() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         if self.job.is_some() {
