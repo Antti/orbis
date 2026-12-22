@@ -292,7 +292,7 @@ mod tests {
     use crate::{
         app::{
             OrbisApp,
-            tests::{click, finish, frame, opened_game},
+            tests::{checked_folder, click, finish, frame, opened_game},
         },
         common, features,
         operations::{self, Outcome, OutputFolder},
@@ -434,7 +434,10 @@ mod tests {
         let output = temp.path().join("out");
         app.extract_contents_to(selection, output.clone());
         finish(&mut app);
-        assert_eq!(app.contents_destination(), Some(output.as_path()));
+        assert_eq!(
+            checked_folder(app.contents_destination()).as_deref(),
+            Some(output.as_path())
+        );
         assert_eq!(
             fs::read(output.join("sce_sys/payload.txt")).unwrap(),
             b"game"
@@ -442,6 +445,9 @@ mod tests {
         assert!(!output.join("sce_sys/param.sfo").exists());
         let notice = app.notice.as_ref().unwrap();
         assert!(notice.message.starts_with("Extracted 1 file ("));
+        assert!(
+            matches!(&notice.output, Some(OutputFolder::Containing(item)) if *item == output.join("sce_sys/payload.txt"))
+        );
         assert_eq!(
             notice.output.as_ref().unwrap().path(),
             output.join("sce_sys")
@@ -606,7 +612,7 @@ mod tests {
         assert!(matches!(
             extract().unwrap(),
             Outcome::Finished {
-                output: OutputFolder::Directory(_),
+                output: OutputFolder::Containing(_),
                 incomplete: false,
                 ..
             }
@@ -661,7 +667,7 @@ mod tests {
         finish(&mut app);
         assert!(matches!(
             app.notice.as_ref().unwrap().output,
-            Some(OutputFolder::Directory(_))
+            Some(OutputFolder::Containing(_))
         ));
         assert_eq!(
             fs::read(output.join("sce_sys/param.sfo")).unwrap(),

@@ -247,6 +247,8 @@ impl Operation {
 pub enum OutputFolder {
     Directory(PathBuf),
     ExtractedGame(PathBuf),
+    /// Keep the full item path so Finder can reveal it without opening a bundle.
+    Containing(PathBuf),
 }
 
 #[derive(Debug)]
@@ -259,6 +261,7 @@ impl OutputFolder {
     pub fn path(&self) -> &Path {
         match self {
             Self::Directory(path) | Self::ExtractedGame(path) => path,
+            Self::Containing(item) => item.parent().expect("an extracted item has a parent"),
         }
     }
 }
@@ -596,10 +599,7 @@ fn extract(
         output: if is_base {
             OutputFolder::ExtractedGame(output)
         } else if !incomplete && let [item] = paths {
-            // Open the containing directory, never the extracted file itself.
-            let mut folder = output.join(item);
-            folder.pop();
-            OutputFolder::Directory(folder)
+            OutputFolder::Containing(output.join(item))
         } else {
             OutputFolder::Directory(output)
         },

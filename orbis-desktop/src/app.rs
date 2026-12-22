@@ -5,12 +5,14 @@ use crate::{
 use eframe::egui;
 
 mod contents;
+mod folders;
 mod game;
 #[cfg(test)]
 mod tests;
 mod tools;
 mod update;
 mod view;
+use folders::{FolderCheck, FolderPicker, FolderTarget};
 use game::FolderView;
 use orbis_cli::install::{DirectoryReport, ExportTarget, GameTarget, InstallMode};
 use std::{
@@ -94,9 +96,7 @@ impl ExtractionDestinations {
     const KEY: &str = "extraction_destinations";
 
     fn remembered(folder: Option<&OsStr>) -> Option<&Path> {
-        folder
-            .map(Path::new)
-            .filter(|p| p.is_absolute() && p.is_dir())
+        folder.map(Path::new).filter(|p| p.is_absolute())
     }
 }
 
@@ -109,6 +109,8 @@ pub struct OrbisApp {
     destinations: ExtractionDestinations,
     action: Action,
     parent: Option<PathBuf>,
+    saved_parent: Option<FolderCheck>,
+    picker: Option<FolderPicker>,
     folder_name: String,
     resume: bool,
     base: UpdateBase,
@@ -156,9 +158,9 @@ impl OrbisApp {
         }
     }
 
-    fn contents_destination(&self) -> Option<&Path> {
-        ExtractionDestinations::remembered(self.destinations.contents.as_deref())
-            .or(self.parent.as_deref())
+    fn contents_destination(&self) -> FolderCheck {
+        let saved = ExtractionDestinations::remembered(self.destinations.contents.as_deref());
+        FolderCheck::new([saved, self.parent.as_deref()])
     }
 
     fn extract_contents_to(&mut self, selection: contents::Selection, output: PathBuf) {
@@ -180,6 +182,7 @@ impl OrbisApp {
         self.contents = None;
         self.artwork = None;
         self.parent = None;
+        self.saved_parent = None;
         if !matches!((&self.base, &base), (UpdateBase::Game(old), UpdateBase::Game(new)) if old.path() == new.path())
         {
             self.mode = InstallMode::Separate;
@@ -280,6 +283,13 @@ impl OrbisApp {
     }
 
     fn poll(&mut self) {
+        if let Some(check) = &self.saved_parent
+            && let std::task::Poll::Ready(path) = check.poll()
+        {
+            self.saved_parent = None;
+            self.parent =
+                path.or_else(|| self.package.as_ref()?.path().parent().map(PathBuf::from));
+        }
         if !self.job.as_ref().is_some_and(Job::is_finished) {
             return;
         }
@@ -308,10 +318,13 @@ impl OrbisApp {
                         Action::Extract
                     };
                     self.folder_name = operations::suggested_folder(&info);
-                    self.parent =
+                    if let Some(path) =
                         ExtractionDestinations::remembered(self.destinations.package.as_deref())
-                            .or_else(|| info.path().parent())
-                            .map(PathBuf::from);
+                    {
+                        self.saved_parent = Some(FolderCheck::new([Some(path)]));
+                    } else {
+                        self.parent = info.path().parent().map(PathBuf::from);
+                    }
                 } else if self.action == Action::Update
                     && !info.update.readiness.has_update_metadata()
                 {
@@ -552,7 +565,11 @@ impl eframe::App for OrbisApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.job.is_none() && !self.close_after_job {
+        if self.picker.is_some() {
+            // The selection belongs to this dialog until it returns or is cancelled.
+            ui.disable();
+            self.poll_picker(frame);
+        } else if self.job.is_none() && !self.close_after_job {
             // Consume drops during painting, not logic: logic can also run with
             // the previous frame's input while the window is hidden.
             let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
@@ -595,6 +612,9 @@ impl eframe::App for OrbisApp {
             });
         }
         self.render(ui, frame);
+        if self.saved_parent.is_some() || self.picker.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

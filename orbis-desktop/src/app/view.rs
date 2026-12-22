@@ -5,6 +5,50 @@ use egui::{Color32, RichText};
 use orbis_cli::install::ChangeKind;
 use std::path::Path;
 
+impl OutputFolder {
+    #[cfg(target_os = "macos")]
+    fn finder_reveal(&self) -> Option<std::process::Command> {
+        let Self::Containing(item) = self else {
+            return None;
+        };
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.args(["-R", "--"]).arg(item);
+        Some(command)
+    }
+
+    fn show_in_file_manager(&self) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(mut command) = self.finder_reveal() {
+            let status = command.status()?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!(
+                    "Finder could not reveal the extracted item ({status})."
+                )))
+            };
+        }
+        open::that(self.path())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn finder_reveals_the_item_even_when_its_parent_is_an_app_bundle() {
+    let output = OutputFolder::Containing("/tmp/My Files/Example.app/Contents".into());
+    let command = output.finder_reveal().unwrap();
+    assert_eq!(command.get_program(), "/usr/bin/open");
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        ["-R", "--", "/tmp/My Files/Example.app/Contents"]
+    );
+    assert!(
+        OutputFolder::Directory("/tmp/My Files".into())
+            .finder_reveal()
+            .is_none()
+    );
+}
+
 impl OrbisApp {
     pub(super) fn render(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         egui::Panel::top("toolbar")
@@ -99,7 +143,7 @@ impl OrbisApp {
                         contents::BrowserAction::Stay => {}
                         contents::BrowserAction::Back => self.contents = None,
                         contents::BrowserAction::Extract(selection) => {
-                            self.extract_contents(frame, selection)
+                            self.pick_contents(selection)
                         }
                         #[cfg(target_os = "macos")]
                         contents::BrowserAction::Drag(item) => {
@@ -124,7 +168,7 @@ impl OrbisApp {
                             if self.notice.is_none() {
                                 ui.add_enabled_ui(
                                     self.job.is_none() && !self.close_after_job,
-                                    |ui| self.export_settings(ui, frame),
+                                    |ui| self.export_settings(ui),
                                 );
                             }
                         } else if self.folder.is_some() {
@@ -139,16 +183,6 @@ impl OrbisApp {
                         }
                     });
             });
-    }
-
-    fn extract_contents(&mut self, frame: &eframe::Frame, selection: contents::Selection) {
-        if let Some(output) = pick_folder(
-            frame,
-            "Choose a folder for extracted files",
-            self.contents_destination(),
-        ) {
-            self.extract_contents_to(selection, output);
-        }
     }
 
     fn package_view(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -204,7 +238,7 @@ impl OrbisApp {
         if self.notice.is_none() {
             ui.add_enabled_ui(idle, |ui| {
                 self.passcode_settings(ui, passcode);
-                self.settings(ui, frame);
+                self.settings(ui);
             });
         }
     }
@@ -289,7 +323,7 @@ impl OrbisApp {
         }
     }
 
-    fn settings(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+    fn settings(&mut self, ui: &mut egui::Ui) {
         let info = self.package.as_ref().unwrap();
         if matches!(self.base, UpdateBase::Pick(_)) {
             let old_action = self.action;
@@ -331,11 +365,10 @@ impl OrbisApp {
                 ui.label(muted(ui, "Full verification reads the package and checks stored hashes, supported HMACs, and file readability. Metadata only excludes game data. Missing checks produce an incomplete result.").size(13.0));
             }
             Action::Extract => {
-                if let Some(path) = folder_picker(ui, frame, "Destination", self.parent.as_deref())
+                if let Some(picker) =
+                    folder_picker(ui, FolderTarget::Package, self.parent.as_deref())
                 {
-                    self.destinations.package = Some(path.clone().into_os_string());
-                    self.parent = Some(path);
-                    self.notice = None;
+                    self.picker = Some(picker);
                 }
                 ui.horizontal(|ui| {
                     ui.label(muted(ui, "Folder name"));
@@ -375,11 +408,10 @@ impl OrbisApp {
                 }
                 ui.add_space(5.0);
                 if matches!(self.base, UpdateBase::Pick(_))
-                    && let Some(path) =
-                        folder_picker(ui, frame, "Extracted base game", self.base.path())
+                    && let Some(picker) =
+                        folder_picker(ui, FolderTarget::UpdateBase, self.base.path())
                 {
-                    self.base = UpdateBase::picked(path);
-                    self.update_target_changed();
+                    self.picker = Some(picker);
                 }
                 if let Some(plan) = self.update_target.preview() {
                     ui.add_space(4.0);
@@ -503,10 +535,12 @@ impl OrbisApp {
                 if let Some(output) = &notice.output {
                     let reveal = match output {
                         OutputFolder::ExtractedGame(_) => egui::Button::new("Show in file manager"),
-                        OutputFolder::Directory(_) => theme::primary("Show in file manager"),
+                        OutputFolder::Directory(_) | OutputFolder::Containing(_) => {
+                            theme::primary("Show in file manager")
+                        }
                     };
                     if ui.add(reveal).clicked()
-                        && let Err(error) = open::that(output.path())
+                        && let Err(error) = output.show_in_file_manager()
                     {
                         reveal_error = Some(error.to_string());
                     }
@@ -525,7 +559,7 @@ impl OrbisApp {
         }
         if let Some(browser) = &mut self.contents {
             if let Some(selection) = browser.footer(ui) {
-                self.extract_contents(frame, selection);
+                self.pick_contents(selection);
             }
             return;
         }
@@ -692,13 +726,12 @@ pub(super) fn path_label(ui: &mut egui::Ui, path: &Path, prefix: &str) {
 
 pub(super) fn folder_picker(
     ui: &mut egui::Ui,
-    frame: &eframe::Frame,
-    label: &str,
+    target: FolderTarget,
     path: Option<&Path>,
-) -> Option<PathBuf> {
+) -> Option<FolderPicker> {
     let clicked = ui
         .horizontal(|ui| {
-            ui.label(heading(label, 13.0));
+            ui.label(heading(target.title(), 13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let browse = ui.button("Browse…");
                 let text = path
@@ -715,19 +748,7 @@ pub(super) fn folder_picker(
             .inner
         })
         .inner;
-    if clicked && let Some(folder) = pick_folder(frame, label, path) {
-        ui.ctx().request_repaint();
-        return Some(folder);
-    }
-    None
-}
-
-fn pick_folder(frame: &eframe::Frame, title: &str, initial: Option<&Path>) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().set_parent(frame).set_title(title);
-    if let Some(path) = initial.filter(|path| path.is_dir()) {
-        dialog = dialog.set_directory(path);
-    }
-    dialog.pick_folder()
+    clicked.then(|| FolderPicker::new(target, FolderCheck::new([path])))
 }
 
 pub(super) fn warning(ui: &mut egui::Ui, message: &str) {

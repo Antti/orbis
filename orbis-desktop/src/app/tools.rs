@@ -25,6 +25,16 @@ impl Default for ExportState {
 }
 
 impl ExportState {
+    pub(super) fn set_base(&mut self, path: PathBuf) {
+        self.base = Some(GameTarget::open(path));
+        self.preview = None;
+    }
+
+    pub(super) fn set_parent(&mut self, path: PathBuf) {
+        self.parent = Some(path);
+        self.preview = None;
+    }
+
     pub(super) fn from_base(base: GameTarget) -> Self {
         Self {
             base: Some(base),
@@ -49,7 +59,7 @@ impl ExportState {
     }
 
     fn change_destination(&mut self, parent: PathBuf) -> Option<Operation> {
-        self.parent = Some(parent);
+        self.set_parent(parent);
         self.check_export()
     }
 }
@@ -203,25 +213,23 @@ impl OrbisApp {
         }
     }
 
-    pub(super) fn export_settings(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+    pub(super) fn export_settings(&mut self, ui: &mut egui::Ui) {
         ui.label(heading("Export merged game", 21.0));
         ui.label(muted(ui, "Copy an original base and its managed separate update into one independent folder. With no installed update, export the base alone."));
         ui.add_space(10.0);
         let state = self.export.as_mut().unwrap();
         let mut changed = false;
-        if let Some(path) = folder_picker(
+        if let Some(picker) = folder_picker(
             ui,
-            frame,
-            "Original base game",
+            FolderTarget::ExportBase,
             state.base.as_ref().map(GameTarget::path),
         ) {
-            state.base = Some(GameTarget::open(path));
-            changed = true;
+            self.picker = Some(picker);
         }
-        if let Some(path) = folder_picker(ui, frame, "Export destination", state.parent.as_deref())
+        if let Some(picker) =
+            folder_picker(ui, FolderTarget::ExportDestination, state.parent.as_deref())
         {
-            state.parent = Some(path);
-            changed = true;
+            self.picker = Some(picker);
         }
         ui.horizontal(|ui| {
             ui.label("Folder name");
